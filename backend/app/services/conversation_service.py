@@ -355,6 +355,11 @@ async def get_conversation_messages(
 
     return [
         {
+            # 消息主键必须回传：前端「答非所问/引用错」的反馈要精确指向某条
+            # assistant 消息。此前只回 role/content/created_at/meta，客户端
+            # 永远拿不到 message_id，POST /feedback 只能退化成"按 answer 文本
+            # + created_at 反查"的启发式匹配（同文重复答时会匹配错行）。
+            "id": str(row.id),
             "role": row.role,
             "content": row.content,
             "created_at": row.created_at.isoformat() if row.created_at else None,

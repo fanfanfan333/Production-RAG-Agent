@@ -38,7 +38,14 @@ class FeedbackRequest(BaseModel):
     rating: Literal["up", "down"]
     question: str = Field(min_length=1, max_length=8000)
     answer: str = Field(max_length=20000)
-    conversation_id: uuid.UUID | None = None
+    # 必填：反馈必须能落到一条真实会话上（服务端要校验"这是不是你的会话、
+    # 这条答案是否真的存在"）。此前声明为可选，但缺省时下游必然走到
+    # "会话不存在"分支返回 404 —— 把"少传参数"伪装成"资源不存在"，
+    # 客户端只会以为是 id 写错了。缺参就该由 Pydantic 给 422。
+    conversation_id: uuid.UUID = Field(
+        ...,
+        description="承载该回答的会话 id（必填）；不属于自己的会话返回 404",
+    )
     message_id: uuid.UUID | None = None
     comment: str | None = Field(default=None, max_length=2000)
 
@@ -77,7 +84,7 @@ async def submit_feedback(
     # Queries are normalized on ingestion; keep exact legacy history valid too.
     question_candidates = {body.question, normalize_text(body.question)}
     async with get_db_session() as session:
-        conversation = await session.get(Conversation, body.conversation_id) if body.conversation_id else None
+        conversation = await session.get(Conversation, body.conversation_id)
         if (conversation is None or conversation.owner_id != user.id
                 or conversation.tenant_id != (home_tenant_id(user) or DEFAULT_TENANT_ID)):
             raise HTTPException(404, "回答记录不存在或不可访问")
@@ -136,7 +143,7 @@ async def submit_feedback(
             answer=body.answer,
             user_id=str(user.id),
             username=user.username,
-            conversation_id=str(body.conversation_id) if body.conversation_id else None,
+            conversation_id=str(body.conversation_id),
             detail={"comment": body.comment, "rating": body.rating},
         ))
 

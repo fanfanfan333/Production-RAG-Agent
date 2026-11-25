@@ -54,6 +54,21 @@ def _safe_count(info, attr: str, default: int = 0) -> int:
     return int(val) if val is not None else default
 
 
+def _vector_count(info) -> int:
+    """向量条数，按可信度回退取第一个非零值.
+
+    Qdrant 1.12 起 ``CollectionInfo`` 不再返回 ``vectors_count``（字段被移除），
+    直接读它恒得 0 —— 同一个响应里出现 ``vector_count=0`` 而 ``points_count=254``
+    的自相矛盾数字。对单向量集合（本项目只有 ``documents`` 一个默认向量）
+    point 数等于向量数，因此 ``points_count`` 是可靠兜底。
+    """
+    for attr in ("vectors_count", "indexed_vectors_count", "points_count"):
+        val = getattr(info, attr, None)
+        if val:
+            return int(val)
+    return 0
+
+
 # ── Public service functions ──────────────────────────────────────────────────
 
 async def list_collections() -> CollectionListResponse:
@@ -73,7 +88,7 @@ async def list_collections() -> CollectionListResponse:
             detail = await client.get_collection(collection_name=col.name)
             summaries.append(CollectionSummary(
                 name=col.name,
-                vector_count=_safe_count(detail, "vectors_count"),
+                vector_count=_vector_count(detail),
                 points_count=_safe_count(detail, "points_count"),
                 status=str(detail.status.value) if detail.status else "unknown",
             ))
@@ -104,7 +119,7 @@ async def get_collection(name: str) -> CollectionInfo:
     result = CollectionInfo(
         name=name,
         status=str(info.status.value) if info.status else "unknown",
-        vector_count=_safe_count(info, "vectors_count"),
+        vector_count=_vector_count(info),
         indexed_vectors_count=_safe_count(info, "indexed_vectors_count"),
         points_count=_safe_count(info, "points_count"),
         segments_count=_safe_count(info, "segments_count"),
