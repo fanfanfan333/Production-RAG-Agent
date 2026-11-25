@@ -251,7 +251,11 @@ def test_migration_file_exists_and_chains_to_head() -> None:
     # head 仍然是**唯一**的；加了 agent_memories 迁移后从 r3l4m5n6o7p8 前移到
     # s5m6n7o8p9q0。这里刻意钉死 head 值：多出第二个 head 就说明有人写了一条
     # 与现有链并行的迁移（部署时 alembic 会直接拒绝 upgrade）。
-    assert heads == ["u7o8p9q0r1s2"], f"迁移未挂在唯一 head 上，当前 heads={heads}"
+    # F7 修复新增 v8p9q0r1s2t3（document_metadata 建表），head 随之前移。
+    assert heads == ["v8p9q0r1s2t3"], f"迁移未挂在唯一 head 上，当前 heads={heads}"
+    # 只保证"唯一 head"不够：把新迁移的 down_revision 写错也能凑出单头，
+    # 但链会断在半路。这里显式钉死链尾关系。
+    assert revisions["v8p9q0r1s2t3"] == "u7o8p9q0r1s2"
     assert revisions["s5m6n7o8p9q0"] == "r3l4m5n6o7p8"
     assert revisions["r3l4m5n6o7p8"] == "q2k3l4m5n6o7"
 

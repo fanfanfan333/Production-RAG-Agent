@@ -11,8 +11,14 @@ from alembic import context
 
 from app.config import get_settings
 from app.db.models import Base
-from app.db.conversation_models import Conversation, Message  # Ensure Alembic sees these models
-from app.db import user_models, feedback_models, professional_models  # noqa: F401
+
+# 注册**全部** ORM 模型（F5）。原先这里只 import 了 5 个 *_models，导致
+# target_metadata 缺 coordination_* / agent_memories / forgeflow_identity_links，
+# `alembic revision --autogenerate` 会把它们当成"多余表"生成 DROP TABLE。
+# 清单一律走 app.db.registry —— 与 app/main.py 用同一份，不允许再分叉。
+from app.db.registry import import_all_models
+
+import_all_models()
 
 config = context.config
 
