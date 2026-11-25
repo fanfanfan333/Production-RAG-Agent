@@ -74,7 +74,7 @@ def _serialize_project(project, *, member_count: int = 0) -> dict:
 
 
 @router.get(
-    "/projects",
+    "",
     summary="我可管理的项目清单",
     description=(
         "返回调用者**可见范围**内的项目。普通成员只见**自己公司**的项目；"
@@ -91,7 +91,7 @@ async def list_projects_endpoint(
 
 
 @router.post(
-    "/projects",
+    "",
     status_code=status.HTTP_201_CREATED,
     summary="创建项目（security.escalate）",
     description=(
@@ -113,7 +113,7 @@ async def create_project_endpoint(
 
 
 @router.get(
-    "/projects/{project_id}",
+    "/{project_id}",
     summary="取单个项目（跨租户 404）",
 )
 async def get_project_endpoint(
@@ -129,7 +129,7 @@ async def get_project_endpoint(
 
 
 @router.patch(
-    "/projects/{project_id}",
+    "/{project_id}",
     summary="改项目名（security.escalate）",
 )
 async def rename_project_endpoint(
@@ -145,7 +145,7 @@ async def rename_project_endpoint(
 
 
 @router.delete(
-    "/projects/{project_id}",
+    "/{project_id}",
     summary="删项目（security.escalate，成员一并删除）",
 )
 async def delete_project_endpoint(
@@ -178,7 +178,7 @@ async def _serialize_members(rows) -> list[dict]:
 
 
 @router.get(
-    "/projects/{project_id}/members",
+    "/{project_id}/members",
     summary="项目成员清单",
     description="默认返回**全部**成员（含已过期）；``active_only=true`` 时只返回当前有效成员。",
 )
@@ -196,7 +196,7 @@ async def list_members_endpoint(
 
 
 @router.post(
-    "/projects/{project_id}/members",
+    "/{project_id}/members",
     summary="加成员 / 更新成员有效期（security.escalate）",
     description=(
         "成员**可跨部门**，但必须与项目**同租户**（项目不跨租户）。"
@@ -220,7 +220,7 @@ async def add_member_endpoint(
 
 
 @router.delete(
-    "/projects/{project_id}/members/{user_id}",
+    "/{project_id}/members/{user_id}",
     summary="移除成员（security.escalate）",
 )
 async def remove_member_endpoint(
