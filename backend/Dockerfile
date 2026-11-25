@@ -1,18 +1,21 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# ⚠️ 本机（Windows + Docker Desktop, 无公网/间歇公网）请**不要**直接用本文件：
-#    `requirements.txt` 钉了 `torch==2.14.0+cpu` / `torchvision==0.29.0+cpu`，
-#    `+cpu` 是 PEP 440 本地版本标识，**标准 PyPI 上没有**（下载会失败）。
-#    正确做法是用下面的「离线 wheelhouse」配方：
+# ⚠️ 本机（Windows + Docker Desktop）默认走**在线**构建，即本文件。
 #
-#        docker build -f Dockerfile.local -t backend-backend:latest .   # 需先备好 _wheels/
-#    或一键（构建失败即中止 + 构建后校验容器内代码与磁盘一致，防"假烤"）：
-#        powershell -ExecutionPolicy Bypass -File build_local.ps1
+#    docker compose -f docker-compose.yml build backend      # 默认就是本文件
+#    docker build -f Dockerfile -t backend-backend:latest .
 #
-#    也可以用覆盖文件（等价于上面的 -f Dockerfile.local）：
-#        docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#    在线构建此前唯一的拦路虎是 `torch==2.14.0+cpu` / `torchvision==0.29.0+cpu`：
+#    `+cpu` 是 PEP 440 本地版本标识，标准 PyPI 上没有。解法不是"必须离线
+#    wheelhouse"，而是给 pip 加一条 **--find-links 指向 pytorch-wheels 目录页**
+#    （见下面的 TORCH_FIND_LINKS）——pip 会解析该页面的链接并直接命中
+#    `torch-2.14.0+cpu-cp312-cp312-manylinux_2_28_x86_64.whl`。
 #
-#    本文件保留为「有公网/CI + 内部 wheelhouse 镜像」的通用配方；它仍需一个
-#    能提供 `+cpu` wheel 的源或等价离线镜像，否则 pip 装不上 GPU-less torch。
+#    已实测（2026-11-24）：页面 3646 个 whl 链接，torch / torchvision 的
+#    cp312 manylinux_2_28_x86_64 都在；注意页面把 `+` 写成 `&#43;`，
+#    人工比对要反转义，pip 自己会处理。
+#
+# `Dockerfile.local`（离线 wheelhouse）保留为**断网兜底**：只有在完全上不了
+# 公网时才需要先跑 `_fetch_wheels.sh` 备好 `_wheels/`，不是日常路径。
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,12 +87,17 @@ COPY requirements.txt constraints.txt ./
 # 上游 PyPI 镜像同样会抖动（TUNA 直接连接被重置）：加 --retries 让 pip 自己重试，
 # 而不是一次抖动就废掉十几分钟的依赖安装层。
 #
-# ⚠️ 这一步需要能解析 `torch==2.14.0+cpu`（见文件顶部说明）。标准 PyPI 没有
-#    `+cpu` 轮子，因此本配方要么指向内部 wheelhouse 镜像，要么改用 Dockerfile.local
-#    的离线 `--find-links /wheels` 路径。若在这里看到
-#    "No matching distribution found for torch==2.14.0+cpu"，就是走错了配方。
+# ⚠️ `--find-links` 是本文件能在**在线**模式下装出 GPU-less torch 的关键：
+#    它让 pip 额外扫一个"目录页"（不是 PEP 503 简单索引，pytorch-wheels 是
+#    普通目录列表），从而解析到 `torch==2.14.0+cpu` 这类**本地版本**轮子。
+#    没有它，pip 只会去 PyPI 找 `2.14.0+cpu`，必然
+#    "No matching distribution found for torch==2.14.0+cpu"。
+#    镜像地址可用 --build-arg TORCH_FIND_LINKS=... 覆盖。
+ARG TORCH_FIND_LINKS=https://mirrors.aliyun.com/pytorch-wheels/cpu/
 RUN pip install --upgrade pip==26.2.1 \
- && pip install --no-cache-dir --retries 5 --timeout 60 --ignore-installed --prefix=/install -c constraints.txt -r requirements.txt
+ && pip install --no-cache-dir --retries 5 --timeout 120 --ignore-installed --prefix=/install \
+      --find-links "${TORCH_FIND_LINKS}" \
+      -c constraints.txt -r requirements.txt
 
 
 # ─────────────────────────────────────────────────────────────────────────────

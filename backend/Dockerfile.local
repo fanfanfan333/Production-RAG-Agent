@@ -1,6 +1,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # 本地构建覆盖层（全部使用国内镜像源，不改动项目原 Dockerfile）
 #
+# ⚠️ 定位已变更（2026-11-24）：这是**断网兜底**配方，不是日常路径。
+#    日常构建请直接用 `Dockerfile` —— 它已通过
+#    `--find-links https://mirrors.aliyun.com/pytorch-wheels/cpu/` 解决
+#    `torch==2.14.0+cpu` 的在线安装问题，不再需要预先下载 1.28 GB 的 _wheels/。
+#    只有完全上不了公网时，才先跑 `_fetch_wheels.sh` 再走本文件。
+#
 # 用法：
 #   docker build -f Dockerfile.local -t backend-backend:latest .
 #
