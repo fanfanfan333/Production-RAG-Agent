@@ -1,9 +1,12 @@
 """add multi-format and ocr metadata
 
 Revision ID: a542124d1db4
-Revises: 
-Create Date: 2026-07-03 09:15:04.654604
+Revises: b1a0c9d8e7f6
 
+D-03：本迁移第一条语句是 op.add_column('documents', ...)，它假定 documents
+已存在，而仓库里从来没有 documents 的建表迁移（表是靠应用的 create_all 建的）。
+空库上 upgrade head 会在这里抛 UndefinedColumnError。因此在链首补了
+b1a0c9d8e7f6_initial_core_schema，本迁移改为接在它后面。
 """
 from typing import Sequence, Union
 
@@ -13,7 +16,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'a542124d1db4'
-down_revision: Union[str, None] = None
+down_revision: Union[str, None] = 'b1a0c9d8e7f6'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
