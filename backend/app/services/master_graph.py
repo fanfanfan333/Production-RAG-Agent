@@ -250,6 +250,34 @@ class MasterState(TypedDict):
 
 # ── 节点：路由 ───────────────────────────────────────────────────────────────
 
+def _apply_intent_gates(intent: str, reason: str) -> tuple[str, str]:
+    """运维开关门禁：被关闭的分支降级为 ``knowledge_qa``（不是静默忽略）.
+
+    ``GENERAL_CHAT_ENABLED`` / ``DOC_SUMMARY_ENABLED`` 在 config 里存在、README
+    也宣传过，但长期没有任何分支引用它们 —— 运维写 ``GENERAL_CHAT_ENABLED=false``
+    以为关掉了闲聊，实际一点没变（去全功能验证 F2）。这里把它们接成真开关。
+
+    为什么降级到 ``knowledge_qa`` 而不是直接报错：降级方向是**更严格**的那一侧
+    （检索 + 证据门控 + 引用校验，没证据就如实拒答），不会把用户的提问变成
+    一个 500；而 reason 里留下 ``;general_chat_disabled`` 之类的后缀，事后能
+    从审计/日志区分"本来就是这个意图"和"被开关改写的"。
+    """
+    settings = get_settings()
+    if intent == "general_chat" and not settings.GENERAL_CHAT_ENABLED:
+        logger.warning(
+            "master_route: general_chat disabled by GENERAL_CHAT_ENABLED — "
+            "falling back to knowledge_qa"
+        )
+        return "knowledge_qa", f"{reason};general_chat_disabled"
+    if intent == "document_summary" and not settings.DOC_SUMMARY_ENABLED:
+        logger.warning(
+            "master_route: document_summary disabled by DOC_SUMMARY_ENABLED — "
+            "falling back to knowledge_qa"
+        )
+        return "knowledge_qa", f"{reason};document_summary_disabled"
+    return intent, reason
+
+
 async def _route_node(state: MasterState) -> dict:
     """
     Query Router 节点.
@@ -260,13 +288,17 @@ async def _route_node(state: MasterState) -> dict:
     forced = state.get("forced_mode")
     if forced:
         logger.info("master_route: using forced mode=%s", forced)
-        return {"intent": forced, "intent_reason": "forced"}
+        # 前端能显式传 mode，所以门禁也必须管到 forced —— 否则运维关掉开关后
+        # 只要页面带上 mode=general_chat 就依然绕过去了。
+        gated, gated_reason = _apply_intent_gates(forced, "forced")
+        return {"intent": gated, "intent_reason": gated_reason}
 
     if not state.get("intent"):
         intent, reason = await route_query(
             state["query"], state.get("history_messages")
         )
-        return {"intent": intent, "intent_reason": reason}
+        gated, gated_reason = _apply_intent_gates(intent, reason)
+        return {"intent": gated, "intent_reason": gated_reason}
 
     # 已经路由过（重试回边）→ 保持原意图
     return {}
@@ -1573,7 +1605,10 @@ def _build_turn_meta(state: MasterState) -> dict:
         # 否则实时流修正好了、看历史又出现"拒答 + 引用"的矛盾画面
         "answer_status": {
             "refused": refused,
-            "sources_used": not refused,
+            # "用了来源"必须真的**有来源**：原先写的是 `not refused`，只由"答案
+            # 看起来像不像拒答"推出，于是闲聊分支（零来源、不检索）的正常回答
+            # 也会被标成"已使用来源"，与实时流和历史回放一起误导用户。
+            "sources_used": has_sources and not refused,
             "note": (
                 "本次答复为拒答：检索到的片段不足以支撑结论，以下来源未被采用。"
                 if refused and has_sources
@@ -2381,7 +2416,9 @@ async def stream_master(
         yield {
             "type": "answer_status",
             "refused": refused,
-            "sources_used": not refused,
+            # 与 _build_turn_meta 口径一致：没有来源（闲聊 / 文档列表）就不能说
+            # "用了来源"。实时流与历史回放必须是同一个判定，否则切页前后两套说法。
+            "sources_used": bool(final_sources) and not refused,
             "note": (
                 "本次答复为拒答：检索到的片段不足以支撑结论，以下来源未被采用。"
                 if refused and final_sources

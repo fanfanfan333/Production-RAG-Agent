@@ -28,11 +28,14 @@ class QueryRequest(BaseModel):
             "Omit (or send null) to start a new conversation."
         ),
     )
-    top_k: int = Field(
-        5,
+    top_k: int | None = Field(
+        None,
         ge=1,
         le=20,
-        description="Number of document chunks to retrieve from the vector store.",
+        description=(
+            "Number of document chunks to retrieve from the vector store. "
+            "Omit to use the server-side default (``RETRIEVAL_TOP_K``)."
+        ),
     )
     mode: Literal[
         "rag",

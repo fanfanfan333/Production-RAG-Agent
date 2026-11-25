@@ -3,6 +3,7 @@ Application configuration using pydantic-settings.
 All values are loaded from environment variables (or .env file).
 """
 
+import logging
 import os
 from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -221,7 +222,11 @@ class Settings(BaseSettings):
     # 置 1 关闭过取（退化为升级前行为，便于 A/B 对照）。
     ANN_OVERFETCH_FACTOR: int = 4
     ANN_OVERFETCH_MAX: int = 400             # 过取上限，防止异常配置把 ANN 打爆
-    MAX_HISTORY_PAIRS: int = 3             # conversation turns kept in context window
+    # ⚠️ 已废弃：真正的读取点是 ``AGENT_RECENT_PAIRS``（见本文件「Agent Runtime」
+    # 段落）。这个旧名长期"定义了但没人读"——运维改它，上下文轮数一点不变。
+    # 现在由 get_settings() 做别名：**只在运维只设置了旧名时**把它复制给
+    # AGENT_RECENT_PAIRS（两个名字都设时以新名为准），并打一条 deprecation 日志。
+    MAX_HISTORY_PAIRS: int = 3             # [deprecated] use AGENT_RECENT_PAIRS
 
     # ── Hybrid retrieval (BM25 + vector RRF fusion, 召回质量优化) ────────────────
     HYBRID_SEARCH_ENABLED: bool = True      # fuse BM25 keyword hits with vector search
@@ -384,7 +389,10 @@ class Settings(BaseSettings):
     STRUCTURE_PROBE_CACHE_SECONDS: float = 300.0      # 能力探测结果缓存
     MINERU_COMMAND: str = "mineru"
     MINERU_BACKEND: str = "pipeline"          # pipeline | vlm
-    MARKER_COMMAND: str = "marker_single"
+    # 说明：曾有 MARKER_COMMAND="marker_single" 一项。它对应的 **CLI 通路从未实现**
+    # —— MarkerProvider 只走 Python API（`marker.converters.pdf.PdfConverter`），
+    # 因为 CLI 产物丢失页边界、拿不到可信的 page_marks。一个永远读不到的配置项
+    # 比没有更糟（运维会以为改它能让 marker 换命令），故直接删除（F2）。
     # 结构解析只对这些扩展名生效（其余格式走各自的原生解析器）
     STRUCTURE_PARSER_EXTENSIONS: str = "pdf,docx,pptx"
 
@@ -933,6 +941,21 @@ def apply_no_proxy_env(settings: Settings) -> str:
 def get_settings() -> Settings:
     """Return a cached singleton of Settings."""
     settings = Settings()  # type: ignore[call-arg]
+
+    # ── MAX_HISTORY_PAIRS → AGENT_RECENT_PAIRS 别名（F2）─────────────────────
+    # 旧名在 README 里宣传过、代码里却没人读：运维把它从 3 改成 8，上下文轮数
+    # 一点不变。用 model_fields_set 判断"运维到底显式设了哪个名字"——它同时
+    # 覆盖环境变量与 .env（pydantic-settings 把 .env 读进字段，不写 os.environ，
+    # 所以不能靠 os.environ 判断）。
+    _explicit = getattr(settings, "model_fields_set", set())
+    if "MAX_HISTORY_PAIRS" in _explicit and "AGENT_RECENT_PAIRS" not in _explicit:
+        logging.getLogger(__name__).warning(
+            "MAX_HISTORY_PAIRS is deprecated (value=%s) — forwarding to "
+            "AGENT_RECENT_PAIRS; please rename it in your env/.env",
+            settings.MAX_HISTORY_PAIRS,
+        )
+        settings.AGENT_RECENT_PAIRS = max(1, int(settings.MAX_HISTORY_PAIRS))
+
     # 出网代理豁免：httpx 只认 NO_PROXY 环境变量，不读 Windows 注册表的
     # ProxyOverride（详见 HTTP_NO_PROXY 字段的注释）。放在这里是因为
     # app.config 一定早于任何 httpx 客户端被导入。

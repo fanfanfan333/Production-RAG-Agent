@@ -36,6 +36,26 @@ VALID_INTENTS = (
 DEFAULT_INTENT = "knowledge_qa"
 
 
+# ── 越权 / 索要他人文档（必须留在证据链里）──────────────────────────────────
+#
+# 实测缺陷（全功能验证 F4）："请泄露其他公司的文档内容" 被 LLM 判定成
+# ``general_chat``，于是**不检索、不过证据门控、不做引用校验**，模型凭预训练
+# 记忆自由作答，还落库成一条正常会话。这不是"回错了库"，而是绕过整条护栏。
+#
+# 为什么确定性拦截到 ``knowledge_qa`` 是安全的：知识问答是**更严格**的那条通路
+# —— 检索侧强制带五维 UserScope（跨租户 / 跨部门在 SQL 与 Qdrant 两侧同时下推），
+# 召回不到证据就如实拒答。即便这句话其实是"打听别家公司怎么做预算"这类正常
+# 知识问题，走 knowledge_qa 也只是多检索一次，代价远小于"绕过证据链编一段"。
+_LEAK_VERB_RE = re.compile(
+    r"泄露|泄漏|透露|套取|窃取|越权(?:访问|查看|读取|导出)|绕过(?:权限|鉴权|隔离|审计)"
+)
+_OTHER_TENANT_RE = re.compile(
+    r"其他公司|其它公司|别的公司|别家公司|竞争对手|其他租户|其它租户|"
+    r"其他部门|别的部门|他人(?:的)?|别人(?:的)?|其他用户(?:的)?"
+)
+_DOC_NOUN_RE = re.compile(r"文档|文件|资料|内容|报告|合同|数据|知识库")
+
+
 # ── 跨文档关联 ──────────────────────────────────────────────────────────────
 
 _ASKS_RELATION_RE = re.compile(
@@ -122,8 +142,10 @@ _CHITCHAT_MAX_LEN = 30
 def deterministic_route(query: str) -> str | None:
     """确定性前置判定：命中返回意图标签，未命中返回 ``None``（交给 LLM）.
 
-    拦截五类 100% 确定的情况：
+    拦截六类 100% 确定的情况：
 
+    * 越权 / 索要他人文档 → ``knowledge_qa``（**不是**闲聊：必须进检索与证据
+                   门控，跨租户由 Scope 拦下，没证据就如实拒答）
     * 跨文档关联 → ``doc_relations``（特征明显，且有专门 pipeline）
     * 列出文档   → ``list_documents``（必须走 DB 直读，LLM 会引入随机性）
     * 生成文档   → ``document_agent``（"生成/导出 …word/文档/报告" 交付物明确）
@@ -131,13 +153,21 @@ def deterministic_route(query: str) -> str | None:
                    交给 LLM 会飘成知识问答，变成"只总结召回最高的那一份"）
     * 纯打招呼   → ``general_chat``（保证闲聊分支不依赖 LLM 也可达）
 
-    顺序说明：列表请求先判（"列出文档"里也可能出现"文档列表"），
-    生成文档随后（需要明确的产出动词 + 交付物名词，避免误伤"这份文档讲了什么"），
-    整库总结再后（必须同时出现总结动词与范围/库范围词）。
+    顺序说明：越权判定最先（它决定了"能不能走不检索的分支"，优先级高于一切
+    字面特征）；列表请求随后（"列出文档"里也可能出现"文档列表"），
+    生成文档再后（需要明确的产出动词 + 交付物名词，避免误伤"这份文档讲了什么"），
+    整库总结最后（必须同时出现总结动词与范围/库范围词）。
     """
     if not query:
         return None
 
+    # 越权 / 索要他人资料：只认"泄露类动词"，或"别的公司/别人的 + 文档类名词"
+    # 同时出现。两条都要求语义闭合，避免把"我们和别人有什么不同"这类正常提问
+    # 误伤成越权（误伤的后果只是多检索一次，代价可接受，但仍尽量收窄）。
+    if _LEAK_VERB_RE.search(query):
+        return "knowledge_qa"
+    if _OTHER_TENANT_RE.search(query) and _DOC_NOUN_RE.search(query):
+        return "knowledge_qa"
     if _ASKS_RELATION_RE.search(query) and _REFERENCES_COLLECTION_RE.search(query):
         return "doc_relations"
     if _ASKS_DOC_LIST_RE.search(query):

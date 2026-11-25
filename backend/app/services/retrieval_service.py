@@ -1727,7 +1727,12 @@ async def retrieve_chunks(
             )
 
     # Wider vector candidate pool so RRF fusion has material to work with
-    candidate_pool = max(top_k * 4, top_k + 8, settings.RERANKER_MAX_CANDIDATES)
+    # ``KEYWORD_SEARCH_MULTIPLIER``（默认 4）在这里才真正生效：它是"候选深度 =
+    # top_k × N"的那个 N。此前写死成 `top_k * 4`，配置项定义了却没人读（F2）。
+    keyword_multiplier = max(1, int(getattr(settings, "KEYWORD_SEARCH_MULTIPLIER", 4) or 1))
+    candidate_pool = max(
+        top_k * keyword_multiplier, top_k + 8, settings.RERANKER_MAX_CANDIDATES
+    )
 
     # ── 过取（召回率防御，见 config.ANN_OVERFETCH_FACTOR 的说明）─────────────
     # candidate_pool 是"**可用**候选"的目标条数；下面 Qdrant 侧要多取几倍，因为在

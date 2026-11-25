@@ -55,6 +55,20 @@ logger = get_logger(__name__)
 
 # ── 指标容器 ─────────────────────────────────────────────────────────────────
 
+def _monitoring_enabled() -> bool:
+    """运行期指标总开关 ``RAG_MONITORING_ENABLED``（F2）.
+
+    背景：这个开关在 config 里定义、README 写着"运行期指标总开关"，但**全仓
+    没有任何引用** —— 运维设成 false 以为停了采集，实际指标照常累计。
+
+    为什么卡在 :class:`_Metrics` 这一层而不是逐个 ``record_*`` 加 if：这里是
+    唯一的写入口，新增一个 ``record_xxx`` 时不可能"忘了接开关"。
+    """
+    from app.config import get_settings
+
+    return bool(getattr(get_settings(), "RAG_MONITORING_ENABLED", True))
+
+
 class _Metrics:
     """线程安全的极简计数器（counter / gauge / latency）."""
 
@@ -66,10 +80,14 @@ class _Metrics:
         self._latency_max: dict[str, float] = {}
 
     def incr(self, key: str, value: int = 1) -> None:
+        if not _monitoring_enabled():
+            return
         with self._lock:
             self._counters[key] = self._counters.get(key, 0) + value
 
     def observe(self, key: str, seconds: float) -> None:
+        if not _monitoring_enabled():
+            return
         with self._lock:
             self._latency_sum[key] = self._latency_sum.get(key, 0.0) + seconds
             self._latency_count[key] = self._latency_count.get(key, 0) + 1
@@ -254,6 +272,33 @@ async def capture_bad_case(signal: BadCaseSignal) -> bool:
     settings = get_settings()
     if not settings.BADCASE_AUTO_CAPTURE:
         return False
+
+    # 队列软上限（F2）：``BADCASE_AUTO_CAPTURE_LIMIT`` 原先定义了却没人读，
+    # 于是 144 条积压会一直涨。语义按 config 注释：**超出时仅记指标**，
+    # 不阻断主链路、不抛异常。limit<=0 视为不限。
+    limit = int(getattr(settings, "BADCASE_AUTO_CAPTURE_LIMIT", 0) or 0)
+    if limit > 0:
+        try:
+            from sqlalchemy import func, select
+
+            from app.db.badcase_models import BadCase
+            from app.db.postgres import get_db_session
+
+            async with get_db_session() as session:
+                total = int(
+                    (await session.execute(select(func.count()).select_from(BadCase))).scalar()
+                    or 0
+                )
+            if total >= limit:
+                record_counter("badcase.capture.skipped_limit")
+                logger.warning(
+                    "badcase queue at soft limit (%d >= %d) — skipped capture "
+                    "(reason=%s); triage existing cases to resume",
+                    total, limit, signal.reason,
+                )
+                return False
+        except Exception as exc:      # noqa: BLE001 — 上限检查失败不阻断回流
+            logger.warning("badcase limit check failed (%s) — capturing anyway", exc)
 
     record_badcase(signal.reason)
 

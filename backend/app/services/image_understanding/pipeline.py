@@ -855,8 +855,19 @@ def _run_fallback(
         result.meta["primary_kept_as_candidate"] = True
 
     # ── 路径 A：Vision LLM（通用转写提示词）────────────────────────────────
+    # TABLE_IMAGE_VISION_RESCUE（F2）：表格的结构还原失败时，是否允许让 Vision
+    # 直接转写 Markdown 表格。这个开关在 config/README 里都有，却从未被读过 ——
+    # 关掉它并不能阻止表格走 VLM，等于"以为省了推理其实照跑"。
+    vision_rescue_allowed = image_type != IMAGE_TYPE_TABLE or bool(
+        getattr(settings, "TABLE_IMAGE_VISION_RESCUE", True)
+    )
     vision = VisionEngine()
-    if not skip_vision and not result.meta.get("vision_unavailable") and vision.is_available():
+    if (
+        vision_rescue_allowed
+        and not skip_vision
+        and not result.meta.get("vision_unavailable")
+        and vision.is_available()
+    ):
         out = vision.process(image, png_bytes=png(), image_type=image_type, role="fallback")
         if out.ok:
             candidates.append(out)

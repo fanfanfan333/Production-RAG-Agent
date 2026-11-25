@@ -699,6 +699,10 @@ async def _stream_graph_events(
     The caller is responsible for wrapping each dict as an SSE ``data:`` line.
     """
     sources_emitted = False
+    # 真正发给前端的**引用来源**条数（doc_digests 不算来源）。answer_status
+    # 的 sources_used 只能由它推出 —— 否则"零来源的自由作答"会被标成用过来源
+    # （与 master_graph 同一条口径，见 F3）。
+    emitted_source_count = 0
     total_chars = 0
     # 累积答案正文：流结束后判断这次是不是"拒答"，用于修正引用来源的展示
     # （见下方 answer_status 事件 —— 拒答却挂着"1 个引用"是自相矛盾的）。
@@ -714,6 +718,7 @@ async def _stream_graph_events(
                 output = event["data"].get("output", {})
                 if sources_node == "retrieve":
                     sources: list[dict] = output.get("sources", [])
+                    emitted_source_count = len(sources)
                     yield {
                         "type": "sources",
                         "sources": sources,
@@ -795,10 +800,11 @@ async def _stream_graph_events(
         yield {
             "type": "answer_status",
             "refused": refused,
-            "sources_used": not refused,
+            # 只有"真的发过来源"才算用过来源；拒答一律 False。
+            "sources_used": emitted_source_count > 0 and not refused,
             "note": (
                 "本次答复为拒答：检索到的片段不足以支撑结论，以下来源未被采用。"
-                if refused
+                if refused and emitted_source_count > 0
                 else ""
             ),
         }

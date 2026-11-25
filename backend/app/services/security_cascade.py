@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
@@ -965,6 +966,64 @@ async def cascade_image_derived(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+def _acl_push_limits() -> tuple[int, int]:
+    """读 ``ACL_SYNC_PUSH_BATCH`` / ``ACL_SYNC_STALE_MAX_RETRIES``（F2）.
+
+    这两个配置项在 config.py 里定义了、设计文档也写了行为，但**全仓没有引用**：
+    "单次异步推送的批大小"和"stale 重试次数上限"都从未生效。这里把它们真正接上：
+    批大小决定每次 ``asyncio.gather`` 并发推多少个点，重试次数决定一个点失败后
+    再试几次（耗尽则升级为 ``logger.error`` + ``acl_sync_stale_total`` 指标）。
+    """
+    from app.config import get_settings
+
+    settings = get_settings()
+    batch = max(1, int(getattr(settings, "ACL_SYNC_PUSH_BATCH", 256) or 1))
+    retries = max(0, int(getattr(settings, "ACL_SYNC_STALE_MAX_RETRIES", 3) or 0))
+    return batch, retries
+
+
+async def _push_one(point_id: str, payload: Mapping[str, Any], *, retries: int) -> bool:
+    """推一个点的 payload；失败按上限重试，耗尽后报错并计指标.
+
+    重试是**立即**重试（``set_payload`` 幂等）：这里没有退避，因为整条链路是
+    "PG 权威 → Qdrant 副本"的追平动作，慢一步不影响读一致性，卡住反而拖住入库。
+    """
+    last: Exception | None = None
+    for _attempt in range(retries + 1):
+        try:
+            return bool(await _set_point_payload(str(point_id), dict(payload)))
+        except Exception as exc:      # noqa: BLE001 — 逐点失败只影响这一个点
+            last = exc
+    logger.error(
+        "ACL payload push exhausted %d attempt(s) for point %s (%s) — "
+        "acl_sync_state should be stale; re-run "
+        "scripts/rematerialize_document_objects.py",
+        retries + 1, point_id, last,
+    )
+    try:
+        from app.services.monitoring_service import record_counter
+
+        record_counter("acl_sync_stale_total")
+    except Exception:      # noqa: BLE001 — 指标是旁路
+        logger.debug("acl_sync_stale_total metric failed", exc_info=True)
+    return False
+
+
+async def _push_items(
+    items: Sequence[Mapping[str, Any]], *, batch: int, retries: int
+) -> int:
+    """按 ``batch`` 分批并发推送，返回成功数（批与批之间串行）."""
+    pushed = 0
+    for start in range(0, len(items), batch):
+        window = items[start:start + batch]
+        results = await asyncio.gather(
+            *(_push_one(item["point_id"], item["payload"], retries=retries) for item in window),
+            return_exceptions=True,
+        )
+        pushed += sum(1 for flag in results if flag is True)
+    return pushed
+
+
 async def push_payload_async(rows: Sequence[Mapping[str, Any]]) -> int:
     """
     把行里内嵌的 ``_payload`` 推给对应 Qdrant 点（逐点 ``set_payload``）.
@@ -972,18 +1031,15 @@ async def push_payload_async(rows: Sequence[Mapping[str, Any]]) -> int:
     失败只告警：payload 是 PG 的副本，推失败不该让入库 / 权限变更整体失败
     （改由第 11 环的 PG 权威复核兜底）。
     """
-    pushed = 0
-    for row in rows:
-        point_id = row.get("_point_id")
-        payload = row.get("_payload")
-        if not point_id or not payload:
-            continue
-        try:
-            if await _set_point_payload(str(point_id), dict(payload)):
-                pushed += 1
-        except Exception:      # noqa: BLE001 — 副本推送失败不阻断
-            logger.exception("push_payload_async: set_payload failed for point %s", point_id)
-    return pushed
+    items = [
+        {"point_id": row.get("_point_id"), "payload": row.get("_payload")}
+        for row in rows
+        if row.get("_point_id") and row.get("_payload")
+    ]
+    if not items:
+        return 0
+    batch, retries = _acl_push_limits()
+    return await _push_items(items, batch=batch, retries=retries)
 
 
 async def _set_point_payload(point_id: str, payload: Mapping[str, Any]) -> bool:
@@ -1038,16 +1094,13 @@ async def _push_document_payload(
         logger.exception("_push_document_payload: load failed for %s", document_id)
         return 0
 
-    pushed = 0
-    for item in items:
-        try:
-            if await _set_point_payload(item["point_id"], item["payload"]):
-                pushed += 1
-        except Exception:      # noqa: BLE001
-            logger.warning(
-                "_push_document_payload: set_payload failed for point %s", item["point_id"]
-            )
-    return pushed
+    if not items:
+        return 0
+    batch, retries = _acl_push_limits()
+    push_items = [
+        {"point_id": item["point_id"], "payload": item["payload"]} for item in items
+    ]
+    return await _push_items(push_items, batch=batch, retries=retries)
 
 
 def _point_id_from_object_id(object_id: str, document_id: str) -> str | None:

@@ -311,6 +311,10 @@ async def query_endpoint(
 ) -> StreamingResponse:
     settings = get_settings()
 
+    # RETRIEVAL_TOP_K 是服务端默认召回深度（F2）：schema 里原先把它写死成 5，
+    # 于是运维改 RETRIEVAL_TOP_K 完全不生效。请求显式给了 top_k 就用请求的。
+    top_k = body.top_k if body.top_k is not None else max(1, int(settings.RETRIEVAL_TOP_K))
+
     # Per-user rate limit — protects the shared Ollama instance
     await enforce_rate_limit(
         request,
@@ -372,7 +376,7 @@ async def query_endpoint(
     logger.info(
         "POST /query | conv=%s top_k=%d mode=%s user=%s collection=%s risk=%s query=%r",
         body.conversation_id,
-        body.top_k,
+        top_k,
         mode,
         user.username,
         body.collection_id,
@@ -386,7 +390,7 @@ async def query_endpoint(
             query=effective_query,
             conversation_id=body.conversation_id,
             retrieval_strategy=body.retrieval_strategy,
-            top_k=body.top_k,
+            top_k=top_k,
             mode=mode,
             user=user,
             collection_id=body.collection_id,

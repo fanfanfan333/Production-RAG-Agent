@@ -81,16 +81,23 @@ def build_default_registry() -> EngineRegistry:
     from app.services.image_understanding.engines.vision_engine import VisionEngine
 
     registry = EngineRegistry()
-    for engine in (
+    engines: list[Engine] = [
         DoclingEngine(),
-        PPStructureEngine(),
         PaddleOCREngine(),
         TableTransformerEngine(),
         CodeParserEngine(),
         PaddleFormulaEngine(),
         VisionEngine(),
         TesseractEngine(),
-    ):
+    ]
+    # LAYOUT_DETECTION_ENABLED（F2）：版面检测（PP-Structure）单独一个开关。
+    # 关掉它就不再注册这个引擎 —— 否则它会照常出现在能力报告/启动日志里，
+    # 运维以为自己关掉了 Paddle 版面模型（显存/启动耗时），实际没有。
+    from app.config import get_settings
+
+    if bool(getattr(get_settings(), "LAYOUT_DETECTION_ENABLED", True)):
+        engines.insert(1, PPStructureEngine())
+    for engine in engines:
         registry.register(engine)
     return registry
 

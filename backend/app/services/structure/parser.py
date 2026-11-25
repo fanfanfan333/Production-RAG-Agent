@@ -118,6 +118,25 @@ def parse_structure(
         if doc is None:
             continue
 
+        # 输出上限（F2）：``STRUCTURE_PARSER_MAX_OUTPUT_CHARS`` 原先定义了却
+        # 没人读。外部 provider（MinerU / Marker / Docling）在畸形 PDF 上可能
+        # 吐出几十 MB 的重复表格，一路传到分块器/嵌入接口会直接把进程打爆。
+        # 截断后**丢弃越界的 page_marks**：留着它们会让页码指向不存在的正文。
+        max_chars = int(getattr(settings, "STRUCTURE_PARSER_MAX_OUTPUT_CHARS", 0) or 0)
+        if max_chars > 0 and len(doc.markdown) > max_chars:
+            original_len = len(doc.markdown)
+            doc.markdown = doc.markdown[:max_chars]
+            doc.page_marks = [m for m in doc.page_marks if m.char_start < max_chars]
+            doc.page_count = max((m.page_number for m in doc.page_marks), default=0)
+            doc.warnings.append(
+                f"truncated to STRUCTURE_PARSER_MAX_OUTPUT_CHARS={max_chars} "
+                f"(provider produced {original_len} chars)"
+            )
+            logger.warning(
+                "structure parser '%s': output truncated %d → %d chars",
+                name, original_len, max_chars,
+            )
+
         # 节点统一从 Markdown 还原（provider 之间不共享结构语义，见 outline 模块）
         doc.nodes = build_nodes_from_markdown(doc.markdown, doc.page_marks)
         logger.info(
