@@ -23,7 +23,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import get_settings
 from app.db.user_models import User
-from app.services.auth_service import decode_token, get_user_by_id
+from app.services.auth_service import AuthError, decode_token, get_user_by_id
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -77,7 +77,18 @@ async def _resolve_user(token: str | None) -> User:
     if _token_kind(token) == "keycloak":
         return await _resolve_keycloak_user(token)
 
-    payload = decode_token(token)
+    # 本地通路必须把 AuthError 显式翻成 HTTPException —— 与下面的 Keycloak 分支
+    # 对称。否则"令牌过期/签名错"这类**常规**失败会以裸 Exception 逃出依赖，
+    # 被 gateway 兜成 500「服务器内部错误」：前端据此无法判断该跳登录页，
+    # 用户看到的是"系统坏了"，而实际只是需要重新登录。
+    try:
+        payload = decode_token(token)
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code or status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
     try:
         user_id = uuid.UUID(payload["sub"])
     except (KeyError, ValueError) as exc:

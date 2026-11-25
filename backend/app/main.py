@@ -11,8 +11,9 @@ Responsibilities:
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.admin_users import router as admin_users_router
 from app.api.agent_runtime import router as agent_runtime_router
@@ -37,24 +38,21 @@ from app.api.share_requests import router as share_requests_router
 from app.api.staff import router as staff_router
 from app.config import RERANK_MIN_SCORE_RATIO_CEILING, get_settings
 from app.middleware.gateway import gateway_middleware
-from app.db import models  # noqa: F401 — registers Phase 2 tables with Base.metadata
-from app.db import conversation_models  # noqa: F401 — registers Phase 4 tables
-from app.db import agent_memory_models  # noqa: F401 — registers Agent Runtime memory table
-from app.db import coordination_models  # noqa: F401 — registers coordinator tasks/events
-from app.db import feedback_models  # noqa: F401 — registers answer_feedback table
-from app.db import badcase_models  # noqa: F401 — registers bad_cases table (回流队列)
-from app.db import quality_models  # noqa: F401 — registers quality_events table (质量监控)
-from app.db import eval_models  # noqa: F401 — registers eval_runs table (评测基线，跨重启保留)
-from app.db import user_models  # noqa: F401 — registers users/collections/audit_logs
-from app.db import share_models  # noqa: F401 — registers share_requests (三层知识库)
-from app.db import staff_models  # noqa: F401 — registers staff_requests (企业身份验证)
-from app.db import company_models  # noqa: F401 — registers companies (公司注册表)
-from app.db import security_models  # noqa: F401 — registers document_objects/projects/project_members/acl_grants (五维安全隔离)
+# 一次性注册全部 ORM 模型（F5）：这份清单过去在 main.py 与 alembic/env.py 各写
+# 一份、而且不一致，导致 autogenerate 会把新表当"多余表"删掉。现在只有一个
+# 事实来源 app/db/registry.py。
+from app.db.registry import import_all_models
 from app.db.postgres import dispose_engine, get_engine
 from app.db.postgres import Base
 from app.db.qdrant import close_qdrant_client
+from app.services.auth_service import AuthError
 from app.services.vector_service import ensure_collection
 from app.utils.logging import get_logger, setup_logging
+
+# 显式调用一次（函数体是幂等的空操作，真正注册发生在 registry 的顶层 import）。
+# 保留调用点是为了让"启动时会注册全部模型"这件事在 main.py 里看得见，而不是
+# 依赖一个 import 副作用。
+import_all_models()
 
 # ── Bootstrap logging immediately (before any other import that logs) ─────────
 _settings = get_settings()
@@ -222,7 +220,14 @@ def check_retrieval_config_guards(settings) -> list[tuple[str, str]]:
 
 # ── Application factory ───────────────────────────────────────────────────────
 def create_app() -> FastAPI:
-    settings = get_settings()
+    # 用模块级 ``_settings``，**不要**在这里重新 ``get_settings()``：
+    # ``get_settings`` 是 lru_cache 单例，正常情况两者是同一个对象；但只要有人
+    # 调过 ``get_settings.cache_clear()``（tests/test_no_proxy_config.py 与
+    # test_image_pipeline.py 都这么做），这里就会拿到**另一个** Settings 实例，
+    # 于是"改 _settings 的开关来验证路由是否挂载"（test_coordination_switch）
+    # 与 lifespan 里的判定分叉 —— 表现为同一个开关两处读到不同值。
+    # 初始化时 ``_settings = get_settings()``，生命周期内不替换，所以用它更稳。
+    settings = _settings
 
     app = FastAPI(
         title=settings.APP_NAME,
@@ -247,6 +252,21 @@ def create_app() -> FastAPI:
     # Correlation IDs, request-size limits, route-class rate limits, production
     # Origin enforcement and security response headers are centralized here.
     app.middleware("http")(gateway_middleware)
+
+    # ── 兜底异常映射 ──────────────────────────────────────────────────────────
+    # ``AuthError`` 是服务层用的跨层异常（带 status_code）。正常情况下
+    # ``api/deps._resolve_user`` 与 ``api/auth.py`` 都会把它翻成 HTTPException，
+    # 但只要有人漏了 try/except，它就会以裸 Exception 穿过 ExceptionMiddleware，
+    # 被外层的 gateway 兜成 500「服务器内部错误」—— 表现为"系统坏了"，
+    # 实际只是令牌过期或密码错误。这里按它自带的 status_code 返回，
+    # 保证这类**可预期**的鉴权失败永远不会变成 5xx。
+    @app.exception_handler(AuthError)
+    async def _auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code or 401,
+            content={"detail": str(exc)},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     # ── Routers ───────────────────────────────────────────────────────────────
     app.include_router(health_router)            # Phase 1 — public (liveness)
