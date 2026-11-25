@@ -8,11 +8,33 @@ import {
 } from "@/lib/api/coordination";
 
 const active = new Set(["queued", "running", "awaiting_approval"]);
+const subtaskPreviewLimit = 2000;
 const labels: Record<string, string> = {
   queued: "已受理", running: "执行中", awaiting_approval: "等待审批",
   completed: "已完成", partial_failure: "部分失败", failed: "失败",
   unavailable: "服务不可用", interrupted: "执行中断", stopped: "已停止",
 };
+
+// 只有后端确实还会受理的停止请求才给按钮：终态任务一律 409，展示按钮等于
+// 诱导用户点一个必然失败的入口。
+function canStop(task: CoordinationTask): boolean {
+  if (active.has(task.status)) return true;
+  return task.status === "interrupted" && Boolean(task.execution_id);
+}
+
+// 子任务详情不含网页正文（最多 3×8000 字符），只保留来源与截断标记。
+function describeSubtask(item: Record<string, unknown>): string {
+  const view: Record<string, unknown> = { ...item };
+  if (Array.isArray(view.pages)) {
+    view.pages = (view.pages as Array<Record<string, unknown>>).slice(0, 3).map((page) => ({
+      url: page.url, title: page.title, truncated: page.truncated,
+    }));
+  }
+  const text = JSON.stringify(view, null, 2);
+  return text.length > subtaskPreviewLimit
+    ? `${text.slice(0, subtaskPreviewLimit)}\n…（已截断，完整内容见状态接口）`
+    : text;
+}
 
 export function CoordinationPanel() {
   const [query, setQuery] = useState("");
@@ -134,14 +156,19 @@ export function CoordinationPanel() {
         {selected.execution_id && <p className="break-all text-sm">执行编号：{selected.execution_id}</p>}
         {(selected.error || selected.reconcile_error) && <p className="text-red-600">{selected.error || selected.reconcile_error}</p>}
         {stopFeedback && <p>停止反馈：{stopFeedback}</p>}
+        {selected.plan?.degradations?.length ? (
+          <p className="text-sm">
+            降级说明：{selected.plan.degradations.map((item) => `${item.from} → ${item.to}（${item.why}）`).join("；")}
+          </p>
+        ) : null}
         {selected.result?.summary && <p>{selected.result.summary}</p>}
         {selected.result?.subtasks?.map((item, index) => <section key={index} className="rounded border border-border p-3">
           <p className="font-medium">{String(item.kind || "子任务")}：{labels[String(item.status)] || String(item.status || "未知")}</p>
-          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words text-xs">{JSON.stringify(item, null, 2)}</pre>
+          <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words text-xs">{describeSubtask(item)}</pre>
         </section>)}
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => void refresh(selected.id)} className="rounded border border-border px-3 py-1">刷新</button>
-          {(active.has(selected.status) || ["interrupted", "unavailable", "failed", "partial_failure"].includes(selected.status)) && <button type="button" disabled={busy} onClick={() => void action("stop")} className="rounded border border-border px-3 py-1">请求停止</button>}
+          {canStop(selected) && <button type="button" disabled={busy} onClick={() => void action("stop")} className="rounded border border-border px-3 py-1">请求停止</button>}
           {selected.status === "awaiting_approval" && <><button type="button" disabled={busy} onClick={() => void action("approve")} className="rounded border border-border px-3 py-1">批准</button><button type="button" disabled={busy} onClick={() => void action("reject")} className="rounded border border-border px-3 py-1">拒绝</button></>}
         </div>
       </div>}

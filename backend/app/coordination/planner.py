@@ -52,18 +52,24 @@ _CODE_PATTERNS = (
     r"提交.{0,8}(?:改动|补丁)",
 )
 
-_RESEARCH_PATTERNS = (
+#: Strong markers name the open web explicitly. Only these may route a request
+#: to the web-research specialist on their own.
+_RESEARCH_STRONG_PATTERNS = (
     r"\bweb search\b",
     r"\bsearch the web\b",
     r"\bresearch\b",
     r"\blatest news\b",
     r"联网",
     r"上网",
-    r"搜索",
     r"网页",
+    r"网上",
     r"最新(?:消息|新闻|进展|资料)",
     r"查一下.{0,12}(?:官网|新闻|资料)",
 )
+
+#: Weak markers are ambiguous in Chinese: "搜索一下知识库里…" is a knowledge-base
+#: question, not a web lookup. They only count when no document marker is present.
+_RESEARCH_WEAK_PATTERNS = (r"搜索",)
 
 _DOCUMENT_PATTERNS = (
     r"文档",
@@ -114,8 +120,15 @@ def plan_request(
     document_timeout: float = 180.0,
     research_timeout: float = 30.0,
     code_timeout: float = 300.0,
+    max_subtasks: int | None = None,
 ) -> Plan:
     """Return a bounded, deterministic plan for ``query``.
+
+    ``max_subtasks`` is the runtime ceiling (``COORDINATION_MAX_SUBTASKS``).
+    It is a parameter rather than a module-level constant read here so this
+    module stays dependency-free and unit-testable; the caller (the service)
+    owns the settings lookup. ``None`` falls back to :data:`MAX_SUBTASKS`,
+    which keeps every existing call site byte-identical.
 
     Raises ``ValueError`` for an unknown explicit kind or an empty objective.
     A document-only request is still a plan (one child), so every task follows
@@ -134,8 +147,10 @@ def plan_request(
         reason = f"caller selected {selected}"
     else:
         wants_code = _matches(_CODE_PATTERNS, objective)
-        wants_research = _matches(_RESEARCH_PATTERNS, objective)
         wants_document = _matches(_DOCUMENT_PATTERNS, objective)
+        wants_research = _matches(_RESEARCH_STRONG_PATTERNS, objective) or (
+            not wants_document and _matches(_RESEARCH_WEAK_PATTERNS, objective)
+        )
         kinds = []
         if wants_document:
             kinds.append("document")
@@ -152,8 +167,9 @@ def plan_request(
     # The planner emits at most one child per specialist. Repeating the same
     # query N times would multiply cost without adding information.
     kinds = list(dict.fromkeys(kinds))
-    if len(kinds) > MAX_SUBTASKS:
-        raise ValueError(f"子任务数量超过上限 {MAX_SUBTASKS}")
+    limit = MAX_SUBTASKS if max_subtasks is None else max(1, int(max_subtasks))
+    if len(kinds) > limit:
+        raise ValueError(f"子任务数量超过上限 {limit}")
 
     timeouts = {
         "document": document_timeout,

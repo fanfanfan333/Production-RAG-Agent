@@ -9,6 +9,7 @@ export type CoordinationTask = {
   reconcile_error?: string;
   stop_requested?: boolean;
   abort_detail?: string;
+  plan?: { degradations?: Array<{ from: string; to: string; why: string }> };
   result?: { summary?: string; subtasks?: Array<Record<string, unknown>> };
 };
 

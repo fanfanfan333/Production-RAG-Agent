@@ -8,13 +8,19 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 _BACKEND_ROOT = str(Path(__file__).resolve().parent.parent)
 if _BACKEND_ROOT not in sys.path:
     sys.path.insert(0, _BACKEND_ROOT)
 
 from app.coordination.forgeflow_client import ForgeRun  # noqa: E402
 from app.coordination.repository import MemoryTaskRepository  # noqa: E402
-from app.coordination.service import CoordinationService  # noqa: E402
+from app.coordination.service import (  # noqa: E402
+    MAX_EVENT_TEXT_CHARS,
+    MAX_STORED_PAGE_CHARS,
+    CoordinationService,
+)
 
 
 def _user(name: str = "alice") -> SimpleNamespace:
@@ -615,6 +621,200 @@ def test_refresh_keeps_failure_of_other_subtasks():
         forge.status = "completed"
         result = await service.refresh(task_id, user, token="token")
         assert result["status"] == "partial_failure"
+
+    asyncio.run(case())
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 缺陷回归（REVIEW_R4）：后台崩溃落库 / 能力降级 / 文档→代码交接 / 超时口径 / 体积上限
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _doc_runner(answer: str = "ok"):
+    async def runner(**kwargs):
+        return SimpleNamespace(
+            answer=answer, sources=[], conversation_id=str(uuid.uuid4()), intent="knowledge_qa"
+        )
+
+    return runner
+
+
+def test_crashed_worker_is_persisted_as_failed_instead_of_hanging():
+    """D-1：循环外的异常必须落库，否则任务永远停在 running。
+
+    两种情况都要成立：事件表只坏一条时带事件落库；事件表整体不可用时，
+    状态写入**不能**跟着事件写一起失败。
+    """
+
+    class BrokenEvents(MemoryTaskRepository):
+        def __init__(self, fail_mode: str) -> None:
+            super().__init__()
+            self.fail_mode = fail_mode
+
+        async def append_event(self, task_id, event_type, data):
+            if self.fail_mode == "all" and event_type not in {"task.accepted", "task.started"}:
+                raise RuntimeError("event log outage")
+            if self.fail_mode == event_type:
+                raise RuntimeError("event log outage")
+            return await super().append_event(task_id, event_type, data)
+
+    async def case():
+        for fail_mode, expect_event in (("subtask.started", True), ("all", False)):
+            repo = BrokenEvents(fail_mode)
+            service = CoordinationService(
+                repo, settings=_settings(), document_runner=_doc_runner()
+            )
+            user = _user()
+            task, _ = await service.create(
+                user=user,
+                query="总结这份文档",
+                idempotency_key=f"crash-key-{fail_mode}",
+            )
+            task_id = uuid.UUID(task["id"])
+            with pytest.raises(RuntimeError, match="event log outage"):
+                await service.run(task_id, user=user)
+            final = await repo.get(task_id)
+            assert final["status"] == "failed", fail_mode
+            assert "event log outage" in (final["error"] or ""), fail_mode
+            assert final["finished_at"], fail_mode
+            events = await repo.list_events(task_id)
+            assert (
+                any(
+                    item["type"] == "task.finished"
+                    and item["data"]["status"] == "failed"
+                    for item in events
+                )
+                is expect_event
+            ), fail_mode
+
+    asyncio.run(case())
+
+
+def test_unconfigured_web_search_degrades_auto_research_to_the_document_answer():
+    """D-2：未配 provider 时 auto 不能把用户丢在"服务不可用"里。"""
+
+    async def case():
+        service = CoordinationService(
+            MemoryTaskRepository(),
+            settings=_settings(WEB_SEARCH_ENDPOINT=""),
+            document_runner=_doc_runner("官网当前价格：¥99"),
+        )
+        user = _user()
+        task, _ = await service.create(
+            user=user,
+            query="查一下公司官网上最新的产品价格",
+            idempotency_key="degrade-key-1",
+        )
+        assert [item["kind"] for item in task["plan"]["subtasks"]] == ["document"]
+        assert task["plan"]["degradations"][0]["from"] == "research"
+        final = await service.run(uuid.UUID(task["id"]), user=user)
+        assert final["status"] == "completed"
+        assert final["result"]["subtasks"][0]["answer"] == "官网当前价格：¥99"
+
+    asyncio.run(case())
+
+
+def test_explicit_research_is_never_silently_substituted():
+    async def case():
+        repo = MemoryTaskRepository()
+        service = CoordinationService(
+            repo,
+            settings=_settings(WEB_SEARCH_ENDPOINT=""),
+            research_factory=lambda **kwargs: _FakeResearch(unavailable=True),
+        )
+        user = _user()
+        task, _ = await service.create(
+            user=user, query="查官网价格", kind="research", idempotency_key="explicit-research-1"
+        )
+        assert [item["kind"] for item in task["plan"]["subtasks"]] == ["research"]
+        final = await service.run(uuid.UUID(task["id"]), user=user)
+        assert final["status"] == "unavailable"
+
+    asyncio.run(case())
+
+
+def test_document_and_code_now_hands_the_answer_to_the_linked_identity():
+    """D-2：document→code 不再是"永远不执行"的死分支。"""
+
+    async def case():
+        forge = _FakeForge()
+        service = _service(forge=forge)
+        user = _user()
+        await service.link_forgeflow(user, token="token")
+        task, _ = await service.create(
+            user=user,
+            query="看看这份文档里的代码有什么问题",
+            idempotency_key="doc-code-key-1",
+        )
+        assert [item["kind"] for item in task["plan"]["subtasks"]] == ["document", "code"]
+        result = await service.run(
+            uuid.UUID(task["id"]), user=user, forgeflow_token="token"
+        )
+        assert forge.created == 1
+        evidence = forge.submitted_context["handoff_results"]
+        assert any(
+            item["kind"] == "document" and item["content"].startswith("answer:")
+            for item in evidence
+        )
+        assert result["status"] != "unavailable"
+
+    asyncio.run(case())
+
+
+def test_timeout_is_reported_as_failure_not_pending_work():
+    """D-3：终态 failed 与摘要"待处理"不许同屏。"""
+
+    async def case():
+        async def slow_runner(**kwargs):
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(answer="late", sources=[], conversation_id=None)
+
+        service = CoordinationService(
+            MemoryTaskRepository(),
+            settings=_settings(COORDINATION_DOCUMENT_TIMEOUT_SECONDS=0.05),
+            document_runner=slow_runner,
+        )
+        user = _user()
+        task, _ = await service.create(
+            user=user, query="总结这份文档", idempotency_key="timeout-key-1"
+        )
+        result = await service.run(uuid.UUID(task["id"]), user=user)
+        assert result["status"] == "failed"
+        assert result["result"]["subtasks"][0]["status"] == "timeout"
+        assert "超时" in result["result"]["summary"]
+        assert "待处理" not in result["result"]["summary"]
+
+    asyncio.run(case())
+
+
+def test_page_text_is_bounded_in_the_result_and_in_the_event_log():
+    """D-6：同一段网页正文不得以完整长度同时写进 result 与事件。"""
+
+    class LongPage(_FakeResearch):
+        async def read_url(self, url):
+            return SimpleNamespace(url=url, title="Long", text="x" * 20000, truncated=False)
+
+    async def case():
+        repo = MemoryTaskRepository()
+        service = CoordinationService(
+            repo, settings=_settings(), research_factory=lambda **kwargs: LongPage()
+        )
+        user = _user()
+        task, _ = await service.create(
+            user=user, query="联网搜索最新规范", idempotency_key="long-page-key-1"
+        )
+        task_id = uuid.UUID(task["id"])
+        result = await service.run(task_id, user=user)
+        page = result["result"]["subtasks"][0]["pages"][0]
+        assert len(page["text"]) == MAX_STORED_PAGE_CHARS
+        assert page["truncated"] is True
+        finished = [
+            item
+            for item in await repo.list_events(task_id)
+            if item["type"] == "subtask.finished"
+        ]
+        preview = finished[0]["data"]["pages"][0]["text_preview"]
+        assert len(preview) <= MAX_EVENT_TEXT_CHARS
 
     asyncio.run(case())
 

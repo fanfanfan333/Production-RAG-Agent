@@ -32,6 +32,16 @@ TERMINAL_STATUSES = frozenset(
 ACTIVE_STATUSES = frozenset({"queued", "running", "awaiting_approval"})
 _CODE_APPROVAL_STATUSES = frozenset({"awaiting_approval", "pending_approval"})
 
+#: Storage/transport ceilings. A single web page can carry 20k characters; the
+#: same text would otherwise be written twice (result + event) and re-sent on
+#: every list request. These bound what is persisted, while the source URL and
+#: ``truncated`` flag keep the loss visible.
+MAX_STORED_PAGE_CHARS = 8000
+MAX_ANSWER_EVIDENCE_CHARS = 4000
+MAX_EVENT_TEXT_CHARS = 600
+MAX_HANDOFF_BYTES = 32768
+MAX_HANDOFF_ITEMS = 6
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -88,18 +98,30 @@ class CoordinationService:
             document_timeout=float(settings.COORDINATION_DOCUMENT_TIMEOUT_SECONDS),
             research_timeout=float(settings.COORDINATION_RESEARCH_TIMEOUT_SECONDS),
             code_timeout=float(settings.COORDINATION_CODE_TIMEOUT_SECONDS),
+            # 扇出上限来自配置（F2）：原先 planner 里写死 MAX_SUBTASKS = 4，
+            # COORDINATION_MAX_SUBTASKS 改了不生效。这里传入运维值，planner 保持
+            # 零依赖（它只认参数）。
+            max_subtasks=int(
+                getattr(settings, "COORDINATION_MAX_SUBTASKS", 4) or 4
+            ),
         )
+        plan, degradations = self._apply_capability_fallbacks(
+            plan, settings=settings, kind=kind
+        )
+        plan_record = {
+            "reason": plan.reason,
+            "subtasks": [asdict(item) for item in plan.subtasks],
+            "collection_id": str(collection_id) if collection_id else None,
+        }
+        if degradations:
+            plan_record["degradations"] = degradations
         task, created = await self.repository.create_or_get(
             tenant_id=str(user.tenant_id),
             user_id=user.id,
             idempotency_key=key,
             request_text=" ".join(query.split()),
             requested_kind=kind,
-            plan={
-                "reason": plan.reason,
-                "subtasks": [asdict(item) for item in plan.subtasks],
-                "collection_id": str(collection_id) if collection_id else None,
-            },
+            plan=plan_record,
         )
         if not created and (
             task["request_text"] != " ".join(query.split())
@@ -118,6 +140,48 @@ class CoordinationService:
                 },
             )
         return task, created
+
+    def _apply_capability_fallbacks(
+        self, plan: Plan, *, settings, kind: str
+    ) -> tuple[Plan, list[dict]]:
+        """Replace specialists whose capability is not configured.
+
+        ``auto`` may route a request to web research on a plain marker, but an
+        unconfigured ``WEB_SEARCH_ENDPOINT`` means that child can only ever end
+        as ``unavailable`` — the user would get "service unavailable" for a
+        question the document path can still answer. Degrade the plan *before*
+        it is persisted so the stored plan is what actually runs.
+
+        An explicit ``kind`` is never rewritten: a caller who asked for research
+        must see the honest "not configured" result, not a silent substitution.
+        """
+        if (kind or "auto").strip().lower() != "auto" or "research" not in plan.kinds:
+            return plan, []
+        if (getattr(settings, "WEB_SEARCH_ENDPOINT", "") or "").strip():
+            return plan, []
+        kinds = list(dict.fromkeys("document" if item == "research" else item for item in plan.kinds))
+        if not kinds:  # pragma: no cover - plan_request never emits an empty plan
+            return plan, []
+        timeout_by_kind = {item.kind: item.timeout_seconds for item in plan.subtasks}
+        subtasks = tuple(
+            SubTask(
+                kind=item,
+                objective=plan.subtasks[0].objective,
+                timeout_seconds=float(timeout_by_kind.get(item, 180.0)),
+                depends_on=tuple(other for other in kinds if other != "code")
+                if item == "code"
+                else (),
+            )
+            for item in kinds
+        )
+        return (
+            Plan(
+                subtasks=subtasks,
+                reason=plan.reason + "；WEB_SEARCH_ENDPOINT 未配置，联网子任务降级为文档问答",
+                default_document=plan.default_document,
+            ),
+            [{"from": "research", "to": "document", "why": "WEB_SEARCH_ENDPOINT 未配置"}],
+        )
 
     async def get_owned(self, task_id: uuid.UUID, user: User) -> dict:
         task = await self.repository.get(task_id)
@@ -170,6 +234,72 @@ class CoordinationService:
         )
 
     async def run(
+        self,
+        task_id: uuid.UUID,
+        *,
+        user: User,
+        forgeflow_token: str = "",
+        user_scope=None,
+    ) -> dict:
+        """Execute a queued task and never leave it stuck in ``running``.
+
+        The API worker is fire-and-forget: anything that escapes the per-subtask
+        ``try`` (event-log outage, aggregation bug, a failed final write) would
+        otherwise leave the row in ``running`` forever, and ``stop`` cannot
+        rescue it because the worker is gone. Persist an honest terminal state
+        here before re-raising.
+        """
+        try:
+            return await self._run_claimed(
+                task_id, user=user, forgeflow_token=forgeflow_token, user_scope=user_scope
+            )
+        except Exception as exc:
+            logger.exception("coordination worker failed for task %s", task_id)
+            await self._persist_worker_failure(task_id, exc, user=user)
+            raise
+
+    async def _persist_worker_failure(
+        self, task_id: uuid.UUID, exc: BaseException, *, user: User
+    ) -> None:
+        """Best-effort terminal write for a crashed worker.
+
+        Only a task this worker actually claimed is touched: a crash before
+        ``claim_start`` (or a rejected foreign task) must not fail someone
+        else's queued work.
+        """
+        try:
+            task = await self.repository.get(task_id)
+            if (
+                not task
+                or task.get("status") != "running"
+                or task.get("tenant_id") != str(user.tenant_id)
+                or task.get("user_id") != str(user.id)
+            ):
+                return
+            error = f"worker 异常终止：{type(exc).__name__}: {exc}"[:1000]
+            fields = {"status": "failed", "error": error, "finished_at": _now()}
+            try:
+                await self.repository.update(
+                    task_id,
+                    fields=fields,
+                    event={
+                        "type": "task.finished",
+                        "data": {"status": "failed", "error": error},
+                    },
+                )
+            except Exception:  # noqa: BLE001 - the event log itself may be the failure
+                # The status write must not depend on the very subsystem that
+                # just died, otherwise the task stays "running" anyway.
+                logger.warning(
+                    "event log unavailable while persisting crash for task %s; "
+                    "writing terminal status without an event",
+                    task_id,
+                )
+                await self.repository.update(task_id, fields=fields)
+        except Exception:  # noqa: BLE001 - the original failure is already surfaced
+            logger.exception("could not persist worker failure for task %s", task_id)
+
+    async def _run_claimed(
         self,
         task_id: uuid.UUID,
         *,
@@ -282,7 +412,7 @@ class CoordinationService:
                         result["status"] = "running"
                         result["execution_id"] = current["execution_id"]
                 await self.repository.append_event(
-                    task_id, "subtask.finished", result
+                    task_id, "subtask.finished", self._event_view(result)
                 )
                 return result
 
@@ -294,23 +424,17 @@ class CoordinationService:
             if code_tasks and (any(not code.depends_on for code in code_tasks) or any(dependency_status.get(dep) != "completed" for code in code_tasks for dep in code.depends_on)):
                 results.extend({"kind": "code", "status": "failed", "error": "前置文档或联网任务未完成，代码任务未执行", "duration_ms": 0} for _ in code_tasks)
             elif code_tasks and prerequisites:
-                if any(item.kind == "document" for item in prerequisites):
-                    results.extend({"kind": "code", "status": "unavailable", "error": "文档权限尚未在传递时复核，代码任务未执行", "duration_ms": 0} for _ in code_tasks)
+                evidence, handoff_error = await self._build_handoff(
+                    results, user=user, user_scope=user_scope
+                )
+                if handoff_error:
+                    results.extend({"kind": "code", "status": "failed", "error": handoff_error, "duration_ms": 0} for _ in code_tasks)
+                elif (not evidence
+                        or any(len(item["source"].encode("utf-8")) > 512 for item in evidence)
+                        or len(json.dumps(evidence, ensure_ascii=False).encode("utf-8")) > MAX_HANDOFF_BYTES):
+                    results.extend({"kind": "code", "status": "failed", "error": "前置结果为空或超出交接上限，代码任务未执行", "duration_ms": 0} for _ in code_tasks)
                 else:
-                    evidence = []
-                    for result in results:
-                        for page in result.get("pages", [])[:3]:
-                            content = str(page.get("text") or "")
-                            source = str(page.get("url") or "")
-                            bounded = content.encode("utf-8")[:9000].decode("utf-8", errors="ignore")
-                            if source and bounded.strip():
-                                evidence.append({"kind": "research", "source": source, "content": bounded,
-                                                 "truncated": bool(page.get("truncated")) or bounded != content})
-                    if (not evidence or any(len(item["source"].encode("utf-8")) > 512 for item in evidence)
-                            or len(json.dumps(evidence, ensure_ascii=False).encode("utf-8")) > 32768):
-                        results.extend({"kind": "code", "status": "failed", "error": "前置联网结果为空，代码任务未执行", "duration_ms": 0} for _ in code_tasks)
-                    else:
-                        results.extend(await asyncio.gather(*(one(item, evidence) for item in code_tasks)))
+                    results.extend(await asyncio.gather(*(one(item, evidence) for item in code_tasks)))
             else:
                 results.extend(await asyncio.gather(*(one(item) for item in code_tasks)))
         else:
@@ -335,6 +459,119 @@ class CoordinationService:
             return uuid.UUID(str(raw)) if raw else None
         except (ValueError, TypeError):
             return None
+
+    async def _build_handoff(
+        self, results: list[dict], *, user: User, user_scope
+    ) -> tuple[list[dict], str]:
+        """Build the evidence a code task may receive, or explain why it must not.
+
+        Research pages are copied verbatim (bounded). From a document result only
+        what the user has already been shown is forwarded — the answer and the
+        sanitized citation snippets — and every cited document id is re-checked
+        against the *current* scope, so a document revoked mid-flight can never
+        ride into the code sandbox.
+        """
+        evidence: list[dict] = []
+        cited: list[dict] = []
+        for result in results:
+            if result.get("kind") == "research":
+                for page in (result.get("pages") or [])[:3]:
+                    content = str(page.get("text") or "")
+                    source = str(page.get("url") or "")
+                    bounded = content.encode("utf-8")[:9000].decode("utf-8", errors="ignore")
+                    if source and bounded.strip():
+                        evidence.append(
+                            {
+                                "kind": "research",
+                                "source": source,
+                                "content": bounded,
+                                "truncated": bool(page.get("truncated")) or bounded != content,
+                            }
+                        )
+            elif result.get("kind") == "document":
+                answer = str(result.get("answer") or "")
+                if answer.strip():
+                    evidence.append(
+                        {
+                            "kind": "document",
+                            "source": "document-qa-answer",
+                            "content": answer[:MAX_ANSWER_EVIDENCE_CHARS],
+                            "truncated": len(answer) > MAX_ANSWER_EVIDENCE_CHARS,
+                        }
+                    )
+                for source in (result.get("sources") or [])[:3]:
+                    snippet = " ".join(str(source.get("text_snippet") or "").split())
+                    label = " ".join(str(source.get("filename") or "").split())
+                    if not snippet or not label:
+                        continue
+                    cited.append(source)
+                    location = str(source.get("location") or "").strip()
+                    evidence.append(
+                        {
+                            "kind": "document",
+                            "source": f"{label}#{location}" if location else label,
+                            "content": snippet,
+                            "truncated": False,
+                        }
+                    )
+        error = await self._recheck_document_access(cited, user=user, user_scope=user_scope)
+        return evidence[:MAX_HANDOFF_ITEMS], error
+
+    async def _recheck_document_access(
+        self, cited: list[dict], *, user: User, user_scope
+    ) -> str:
+        ids = {str(item.get("document_id")) for item in cited if item.get("document_id")}
+        if not ids:
+            return ""
+        base = getattr(user_scope, "base", None)
+        if base is None:
+            return "缺少文档权限范围，代码任务未执行"
+        try:
+            wanted = [uuid.UUID(raw) for raw in ids]
+        except (ValueError, TypeError):
+            return "文档引用标识无效，代码任务未执行"
+        from app.db.models import Document
+        from app.db.postgres import get_db_session
+        from app.services.tenancy import can_access_document
+
+        async with get_db_session() as session:
+            for doc_id in wanted:
+                doc = await session.get(Document, doc_id)
+                if doc is None or not can_access_document(
+                    doc,
+                    user,
+                    owner_id=base.owner_id,
+                    tenant_ids=base.tenant_ids,
+                    owns_tenant_ids=base.owns_tenant_ids,
+                ):
+                    return "引用文档的访问权限在交接时已变化，代码任务未执行"
+        return ""
+
+    @staticmethod
+    def _event_view(result: dict) -> dict:
+        """Compact copy of a subtask result for the event log.
+
+        ``result`` is the authoritative record; writing the full web page text a
+        second time into ``subtask.finished`` doubles storage and every
+        ``GET /events`` response for no extra information.
+        """
+        view = dict(result)
+        pages = view.pop("pages", None)
+        if pages:
+            view["pages"] = [
+                {
+                    "url": page.get("url"),
+                    "title": str(page.get("title") or "")[:200],
+                    "text_preview": str(page.get("text") or "")[:MAX_EVENT_TEXT_CHARS],
+                    "truncated": bool(page.get("truncated")),
+                }
+                for page in pages[:3]
+            ]
+        if "answer" in view:
+            answer = str(view.get("answer") or "")
+            view["answer"] = answer[:MAX_EVENT_TEXT_CHARS]
+            view["answer_truncated"] = len(answer) > MAX_EVENT_TEXT_CHARS
+        return view
 
     async def _execute(
         self,
@@ -450,12 +687,13 @@ class CoordinationService:
                 page = await research.read_url(result.url)
                 if not page.text.strip():
                     raise ResearchUnavailable("网页未返回可用正文")
+                text = page.text[:MAX_STORED_PAGE_CHARS]
                 pages.append(
                     {
                         "url": page.url,
                         "title": page.title or result.title,
-                        "text": page.text,
-                        "truncated": page.truncated,
+                        "text": text,
+                        "truncated": page.truncated or len(text) < len(page.text),
                     }
                 )
             except (ResearchUnavailable, UnsafeUrl) as exc:
@@ -481,28 +719,28 @@ class CoordinationService:
         if "partial_failure" in statuses:
             return "partial_failure"
         if any(status == "completed" for status in statuses):
-            if all(status == "stopped" for status in statuses):
-                return "stopped"
+            # Mixed outcome (some finished, some failed/timed out) — never
+            # "stopped", which would require *every* child to be stopped.
             return "partial_failure"
         if statuses and all(status == "unavailable" for status in statuses):
             return "unavailable"
         if "stopped" in statuses:
             return "stopped"
+        # ``timeout`` and ``failed`` are both incomplete work, not pending work:
+        # the task is over and one or more children did not finish in time.
         return "failed"
 
     @staticmethod
     def _summary(results: list[dict]) -> str:
         completed = [item["kind"] for item in results if item.get("status") == "completed"]
         partial = [item["kind"] for item in results if item.get("status") == "partial_failure"]
-        pending = [
-            item["kind"]
-            for item in results
-            if item.get("status") in {"awaiting_approval", "timeout"}
-        ]
+        pending = [item["kind"] for item in results if item.get("status") == "awaiting_approval"]
+        timed_out = [item["kind"] for item in results if item.get("status") == "timeout"]
         failed = [
             item["kind"]
             for item in results
-            if item.get("status") not in {"completed", "partial_failure", "awaiting_approval", "timeout"}
+            if item.get("status")
+            not in {"completed", "partial_failure", "awaiting_approval", "timeout"}
         ]
         parts = []
         if completed:
@@ -511,6 +749,8 @@ class CoordinationService:
             parts.append("部分完成：" + "、".join(partial))
         if pending:
             parts.append("待处理：" + "、".join(pending))
+        if timed_out:
+            parts.append("未完成（超时）：" + "、".join(timed_out))
         if failed:
             parts.append("未完成：" + "、".join(failed))
         return "；".join(parts) if parts else "没有可汇总的子任务"

@@ -53,6 +53,25 @@ def test_complex_request_fans_out_to_bounded_specialists():
 
 def test_explicit_kind_bypasses_marker_guessing():
     assert plan_request("修复登录页", kind="research").kinds == ("research",)
+    assert plan_request("修复登录页", kind="code").kinds == ("code",)
+
+
+def test_bare_search_inside_a_knowledge_base_question_is_not_web_research():
+    """「搜索一下知识库里…」是知识库提问，不是联网。
+
+    裸「搜索」是弱信号：只命中它时用户拿不到联网能力（未配置 provider 时
+    必然是 unavailable），却会因此丢掉本来能答的文档问答。
+    """
+    plan = plan_request("搜索一下知识库里关于报销的规定")
+    assert plan.kinds == ("document",)
+    assert "research" not in plan.kinds
+
+
+def test_explicit_web_marker_still_routes_to_research():
+    assert plan_request("查一下公司官网上最新的产品价格").kinds == ("research",)
+    assert plan_request("搜索最新的行业新闻").kinds == ("research",)
+    # 弱信号在没有文档标记时仍然有效。
+    assert plan_request("搜索一下量子计算").kinds == ("research",)
 
 
 def test_unknown_kind_and_empty_query_are_rejected():
