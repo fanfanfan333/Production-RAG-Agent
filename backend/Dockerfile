@@ -31,9 +31,17 @@ FROM python:3.12-slim AS builder
 # `ARG APT_MIRRORS=a b c` 只取第一个词（构建日志里展开成 `for m in a`），
 # 多镜像回退会静默失效（有防护的假象）。带空格的 ARG 默认值必须加引号。
 # 单个镜像名仍可覆盖，且没有引号坑：
-#   docker compose build --build-arg APT_MIRROR=mirrors.cloud.tencent.com
-ARG APT_MIRROR=mirrors.aliyun.com
-ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+#   docker compose build --build-arg APT_MIRROR=mirrors.aliyun.com
+#
+# ⚠️ 默认源为什么是腾讯而不是阿里云（2026-11-24 实修）：本机实测 apt 吞吐
+#    阿里云 ~534 KiB/s、腾讯 ~7319 KiB/s、华为 ~7862 KiB/s（见 Dockerfile.local
+#    顶部那张表）。而下面的循环是「第一条 apt-get update 成功就 break」——
+#    把最慢的源放在第一条，等于**每次构建都必然挑中最慢的源**。
+#    症状极具欺骗性：构建日志停在 apt 层 17 分钟不动、无任何错误输出
+#    （不是网络断，是在以 0.5 MB/s 慢慢爬），很容易被误判成"构建卡死"。
+#    现在默认腾讯，回退顺序 华为 → 阿里云（阿里云只作最后兜底）。
+ARG APT_MIRROR=mirrors.cloud.tencent.com
+ARG PIP_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -59,7 +67,7 @@ RUN echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf
 # URI 仍是 `http://`，请求被发到 80 端口 —— 而国内镜像的 80 端口普遍返回 502，
 # 表现为"源看着换了却依然 apt 失败"。Dockerfile.local 早已写明这个坑，这里同步修。
 RUN set -eu; \
-    for m in ${APT_MIRROR} mirrors.cloud.tencent.com mirrors.huaweicloud.com; do \
+    for m in ${APT_MIRROR} mirrors.huaweicloud.com mirrors.aliyun.com; do \
       sed -i "s|http://deb.debian.org|https://${m}|g" /etc/apt/sources.list.d/debian.sources; \
       if apt-get -o Acquire::Retries=3 update; then echo "APT_MIRROR_OK=${m}"; break; fi; \
       echo "APT_MIRROR_FAILED=${m}"; \
@@ -104,10 +112,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 #
 # 先落 gai.conf（同 builder 阶段，理由见上）：apt 同样会卡在不可达的 IPv6 上。
 # APT_MIRROR 在 runtime 阶段需重新声明（ARG 是 stage 作用域），回退逻辑同 builder。
-ARG APT_MIRROR=mirrors.aliyun.com
+ARG APT_MIRROR=mirrors.cloud.tencent.com
 RUN echo 'precedence ::ffff:0:0/96  100' >> /etc/gai.conf \
  && set -eu; \
-    for m in ${APT_MIRROR} mirrors.cloud.tencent.com mirrors.huaweicloud.com; do \
+    for m in ${APT_MIRROR} mirrors.huaweicloud.com mirrors.aliyun.com; do \
       sed -i "s|http://deb.debian.org|https://${m}|g" /etc/apt/sources.list.d/debian.sources; \
       if apt-get -o Acquire::Retries=3 update; then echo "APT_MIRROR_OK=${m}"; break; fi; \
       echo "APT_MIRROR_FAILED=${m}"; \
