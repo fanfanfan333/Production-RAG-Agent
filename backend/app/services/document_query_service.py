@@ -456,6 +456,22 @@ async def delete_document(
 
     # ── 3. Delete PostgreSQL row ──────────────────────────────────────────────
     async with get_db_session() as session:
+        # 先关掉指向该文档的待审「申请共享」，再删行：share_requests.document_id
+        # 是 ON DELETE SET NULL，删完就再也查不到这些申请 —— 它们会一直挂在
+        # 审核人的 inbox 里，点「同意」还会因文档不存在而 500（线上实测）。
+        from app.services.share_service import (
+            cancel_publish_requests_for_deleted_document,
+        )
+
+        closed = await cancel_publish_requests_for_deleted_document(
+            session, document_id
+        )
+        if closed:
+            logger.info(
+                "Cancelled %s pending share request(s) for deleted document_id=%s",
+                closed,
+                doc_id_str,
+            )
         await session.execute(
             delete(Document).where(Document.id == document_id)
         )

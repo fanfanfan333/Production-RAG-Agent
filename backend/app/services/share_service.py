@@ -53,6 +53,10 @@ class ShareError(Exception):
         self.status_code = status_code
 
 
+# 文档已不存在时给申请留的结论文案（申请人「查看申请」与审计共用一份）
+DEAD_DOCUMENT_COMMENT = "文档已删除，申请自动关闭"
+
+
 # 申请意图 → 中文（前端列表 / 审核按钮 / 审计日志共用一份）
 INTENT_LABELS: dict[str, str] = {
     ShareRequest.INTENT_PUBLISH: "申请共享",
@@ -554,15 +558,27 @@ async def review_request(
             ) from None
     elif approve:
         # 批准 = 真正发布到目标层级（PG + 向量载荷 + 审计）
-        doc = await set_document_access_level(
-            document_id,
-            level=target_level,
-            department_id=target_department_id,
-            actor_id=reviewer.id,
-            actor_username=reviewer.username,
-            action="share.request.approve",
-            detail_extra=f"申请={request_id}; 申请人={requester_username}",
-        )
+        try:
+            doc = await set_document_access_level(
+                document_id,
+                level=target_level,
+                department_id=target_department_id,
+                actor_id=reviewer.id,
+                actor_username=reviewer.username,
+                action="share.request.approve",
+                detail_extra=f"申请={request_id}; 申请人={requester_username}",
+            )
+        except TierError as exc:
+            if exc.status_code == 404:
+                # 申请提交后文档被删（申请人自删 / 删除申请获批 / 管理员清理）。
+                # 这类申请已无对象可发布，必须就地关闭：否则审核人每次点
+                # 「同意」都是 500，且这行会永远挂着占据待办角标。
+                await close_request_as_cancelled(request_id)
+                raise ShareError(
+                    "文档已被删除，该申请已自动关闭", status_code=409
+                ) from None
+            # 其余层级校验失败（缺 department_id 等）是业务错误，不是 5xx
+            raise ShareError(str(exc), status_code=exc.status_code) from None
         published = {
             "document_id": str(doc.id),
             "access_level": doc.access_level,
@@ -606,6 +622,65 @@ async def review_request(
         reviewer.username, document_name,
     )
     return request, published, deleted
+
+
+async def close_request_as_cancelled(
+    request_id: uuid.UUID, *, comment: str = DEAD_DOCUMENT_COMMENT
+) -> bool:
+    """把一条仍处于 pending 的申请就地关闭为 cancelled.
+
+    用于「申请还在，但它的目标文档已经不存在」的失效收尾。返回是否真的改了
+    状态（已被别人处理过则返回 False，调用方据此决定是否报冲突）。
+    """
+    async with get_db_session() as session:
+        request = await session.get(ShareRequest, request_id)
+        if request is None or request.status != ShareRequest.STATUS_PENDING:
+            return False
+        request.status = ShareRequest.STATUS_CANCELLED
+        request.review_comment = comment
+        request.reviewed_at = _now()
+        request.requester_seen = False   # 让申请人在「查看申请」里看到这条结论
+        await session.flush()
+        return True
+
+
+def _dead_document_update(document_id):
+    """构造「关闭该文档待审申请」的 UPDATE（单独抽出来便于测试编译断言语义）."""
+    from sqlalchemy import or_, update
+
+    return (
+        update(ShareRequest)
+        .where(
+            ShareRequest.document_id == document_id,
+            ShareRequest.status == ShareRequest.STATUS_PENDING,
+            # 历史行 intent 可能为 NULL（早期没有该列），按 publish 语义兜底
+            or_(
+                ShareRequest.intent.is_(None),
+                ShareRequest.intent == ShareRequest.INTENT_PUBLISH,
+            ),
+        )
+        .values(
+            status=ShareRequest.STATUS_CANCELLED,
+            review_comment=DEAD_DOCUMENT_COMMENT,
+            reviewed_at=_now(),
+            requester_seen=False,
+        )
+    )
+
+
+async def cancel_publish_requests_for_deleted_document(session, document_id) -> int:
+    """文档被删除时，把指向它的待审「申请共享」一并置为 cancelled.
+
+    必须在删 ``documents`` 行**之前**、同一个事务里执行：``share_requests.
+    document_id`` 是 ``ON DELETE SET NULL``，行一删就再也定位不到这些申请，
+    它们会永久挂在审核人的 inbox 里（点「同意」还会因文档不存在而 500）。
+
+    只处理 ``intent=publish``：``intent=delete`` 的那条正在被 ``review_request``
+    审批，删除成功后由它自己置 ``approved``；若在这里一并改 cancelled，
+    随后的状态流转会撞「该申请已被处理」（409）。
+    """
+    result = await session.execute(_dead_document_update(document_id))
+    return int(result.rowcount or 0)
 
 
 async def cancel_request(user: User, request_id: uuid.UUID) -> ShareRequest:
