@@ -47,6 +47,7 @@ pillow==12.3.0
 python-docx==1.2.0
 python-pptx==1.0.2
 openpyxl==3.1.5
+pandas==2.2.2
 xlsxwriter==3.2.9
 # Match the runtime OpenCV ABI; image preprocessing tests require real OpenCV.
 numpy==1.26.4
