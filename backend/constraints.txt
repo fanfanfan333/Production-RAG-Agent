@@ -38,12 +38,12 @@ decorator==5.3.1
 defusedxml==0.7.1
 dill==0.4.1
 distro==1.9.0
-doclang==0.7.3
-docling==2.137.0
-docling-core==2.101.1
-docling-ibm-models==4.0.2
-docling-parse==7.22.2
-docling-slim==2.137.0
+doclang==0.8.0
+docling==2.142.0
+docling-core==2.104.0
+docling-ibm-models==4.0.4
+docling-parse==7.22.4
+docling-slim==2.142.0
 einops==0.8.2
 encutils==1.0.0
 et_xmlfile==2.0.0
@@ -137,7 +137,7 @@ paddlepaddle==3.3.1
 paddlex==3.7.2
 pandas==2.2.2
 peft==0.21.0
-pillow==12.3.0
+pillow==13.0.0
 pluggy==1.6.0
 polyfactory==3.3.0
 portalocker==2.10.1
