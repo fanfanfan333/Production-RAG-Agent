@@ -156,6 +156,7 @@ class PreparedUpload:
 # 别处引用它，任务可能在运行途中被 GC 回收并静默取消（CPython 的已知陷阱）。
 _ingestion_tasks: dict[uuid.UUID, asyncio.Task] = {}
 _cancelled_ingestions: set[uuid.UUID] = set()
+_waiting_ingestions: set[uuid.UUID] = set()
 _ingestion_lock = asyncio.Lock()
 _reserved_ingestion_slots = 0
 
@@ -182,6 +183,9 @@ def cancel_ingestion(doc_id: uuid.UUID) -> bool:
     if not is_ingesting(doc_id):
         return False
     _cancelled_ingestions.add(doc_id)
+    task = _ingestion_tasks[doc_id]
+    if doc_id in _waiting_ingestions and not task.cancelling():
+        task.cancel()
     return True
 
 
@@ -189,7 +193,7 @@ async def stop_ingestion_before_delete(doc_id: uuid.UUID) -> None:
     if cancel_ingestion(doc_id):
         task = _ingestion_tasks.get(doc_id)
         if task is not None:
-            await task
+            await asyncio.shield(task)
 
 
 def _build_term_rows(items: list, max_chars: int) -> list[tuple[int, str, str]]:
@@ -1152,7 +1156,11 @@ async def _ingestion_runner(
 ) -> None:
     """后台任务入口：跑完管线后把任务从注册表摘掉。"""
     try:
+        if doc_id in _cancelled_ingestions:
+            raise asyncio.CancelledError
+        _waiting_ingestions.add(doc_id)
         async with _ingestion_lock:
+            _waiting_ingestions.discard(doc_id)
             if doc_id in _cancelled_ingestions:
                 raise asyncio.CancelledError
             await _run_ingestion(
@@ -1164,6 +1172,7 @@ async def _ingestion_runner(
         await _update_document(doc_id, status=DocumentStatus.FAILED, current_stage="cancelled",
                                error_message="已取消入库；重新上传同一文件可继续。")
     finally:
+        _waiting_ingestions.discard(doc_id)
         _cancelled_ingestions.discard(doc_id)
         _ingestion_tasks.pop(doc_id, None)
 

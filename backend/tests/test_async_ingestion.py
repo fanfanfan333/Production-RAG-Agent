@@ -437,3 +437,39 @@ def test_upload_reservation_rejects_over_capacity_and_releases_on_error():
             raise ValueError("validation failed")
     with ds.reserve_ingestion_slots(2, capacity=2):
         pass
+
+def test_queued_ingestion_can_cancel_while_another_document_is_running(monkeypatch):
+    async def run():
+        active = asyncio.Event()
+        release = asyncio.Event()
+        updates = []
+
+        async def pipeline(*args, **kwargs):
+            active.set()
+            await release.wait()
+
+        async def update(doc_id, **fields):
+            updates.append((doc_id, fields["current_stage"]))
+
+        monkeypatch.setattr(ds, "_run_ingestion", pipeline)
+        monkeypatch.setattr(ds, "_update_document", update)
+        first, second = [FakeDoc(DocumentStatus.PENDING) for _ in range(2)]
+        for doc in (first, second):
+            ds.schedule_ingestion(ds.PreparedUpload(doc=doc, tenant_id="default", file_size=1), "a.md", b"a")
+        tasks = [ds._ingestion_tasks[d.id] for d in (first, second)]
+        try:
+            await asyncio.wait_for(active.wait(), timeout=2)
+            deletion = asyncio.create_task(ds.stop_ingestion_before_delete(second.id))
+            done, _ = await asyncio.wait({deletion}, timeout=0.2)
+            assert deletion in done
+            await deletion
+            assert not tasks[0].done()
+            assert not ds.is_ingesting(second.id)
+            assert updates == [(second.id, "cancelled")]
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if "deletion" in locals():
+                await asyncio.gather(deletion, return_exceptions=True)
+
+    asyncio.run(run())
