@@ -76,6 +76,14 @@ jobs:
       - name: Python dependency security gate
         run: python scripts/audit_python_dependencies.py --out /tmp/python-dependency-audit.json
 
+      - name: Upload dependency audit findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dependency-audit
+          path: /tmp/python-dependency-audit.json
+          if-no-files-found: ignore
+
       # ── 门禁 1：条件分支内 import 遮蔽模块级导入（UnboundLocalError 隐患）──
       - name: "门禁 1 · check_shadowed_imports"
         run: python scripts/check_shadowed_imports.py .
