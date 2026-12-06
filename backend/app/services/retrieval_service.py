@@ -861,6 +861,7 @@ def _metadata_conditions(flt: MetadataFilter | None) -> list:
         )
 
     for key, values in (
+        ("document_id", flt.document_ids),
         ("doc_type", flt.doc_types),
         ("doc_year", flt.years),
         ("language", flt.languages),
@@ -883,6 +884,9 @@ def _metadata_conditions(flt: MetadataFilter | None) -> list:
         elif tag_conds:
             conds.append(qmodels.Filter(should=tag_conds))
 
+    excluded = _or_condition("document_id", flt.exclude_document_ids)
+    if excluded is not None:
+        conds.append(qmodels.Filter(must_not=[excluded]))
     return conds
 
 
@@ -1779,6 +1783,9 @@ async def retrieve_chunks(
 
     graph_keys = set()
     if graph_chunks and settings.RERANKER_ENABLED:
+        if meta_conds and (metadata_filter.document_ids or metadata_filter.exclude_document_ids):
+            # A bridge can contain evidence from outside the requested document set.
+            graph_chunks = [replace(chunk, _graph_context=[]) for chunk in graph_chunks]
         if scope is None:
             return []
         for chunk in graph_chunks[:30]:

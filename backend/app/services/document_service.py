@@ -159,6 +159,8 @@ _cancelled_ingestions: set[uuid.UUID] = set()
 _waiting_ingestions: set[uuid.UUID] = set()
 _ingestion_lock = asyncio.Lock()
 _reserved_ingestion_slots = 0
+_reserved_ingestion_bytes = 0
+_ingestion_bytes: dict[uuid.UUID, int] = {}
 
 
 class IngestionQueueFull(Exception):
@@ -166,16 +168,19 @@ class IngestionQueueFull(Exception):
 
 
 @contextmanager
-def reserve_ingestion_slots(count: int, *, capacity: int):
+def reserve_ingestion_slots(count: int, *, capacity: int, size: int = 0, byte_capacity: int = 0):
     # Reserve before reading file bytes. One server worker owns this queue.
-    global _reserved_ingestion_slots
-    if active_ingestion_count() + _reserved_ingestion_slots + count > capacity:
+    global _reserved_ingestion_slots, _reserved_ingestion_bytes
+    if (active_ingestion_count() + _reserved_ingestion_slots + count > capacity
+            or (byte_capacity and sum(_ingestion_bytes.values()) + _reserved_ingestion_bytes + size > byte_capacity)):
         raise IngestionQueueFull
     _reserved_ingestion_slots += count
+    _reserved_ingestion_bytes += size
     try:
         yield
     finally:
         _reserved_ingestion_slots -= count
+        _reserved_ingestion_bytes -= size
 
 
 def cancel_ingestion(doc_id: uuid.UUID) -> bool:
@@ -1198,7 +1203,15 @@ def schedule_ingestion(
         )
     )
     _ingestion_tasks[doc.id] = task
-    task.add_done_callback(lambda _t, _id=doc.id: _ingestion_tasks.pop(_id, None))
+    _ingestion_bytes[doc.id] = len(content)
+
+    def release(completed: asyncio.Task) -> None:
+        current = _ingestion_tasks.get(doc.id)
+        if current is None or current is completed:
+            _ingestion_tasks.pop(doc.id, None)
+            _ingestion_bytes.pop(doc.id, None)
+
+    task.add_done_callback(release)
     logger.info(
         "Ingestion scheduled in background — id=%s filename='%s' owner=%s (active=%d)",
         doc.id, filename, owner_id, active_ingestion_count(),

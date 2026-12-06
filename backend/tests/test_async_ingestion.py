@@ -476,3 +476,13 @@ def test_queued_ingestion_can_cancel_while_another_document_is_running(monkeypat
                 await asyncio.gather(deletion, return_exceptions=True)
 
     asyncio.run(run())
+
+def test_upload_reservation_rejects_byte_overflow_and_releases_budget():
+    import pytest
+
+    with ds.reserve_ingestion_slots(1, capacity=10, size=40, byte_capacity=50):
+        with pytest.raises(ds.IngestionQueueFull):
+            with ds.reserve_ingestion_slots(1, capacity=10, size=11, byte_capacity=50):
+                pytest.fail("byte budget was exceeded")
+    with ds.reserve_ingestion_slots(1, capacity=10, size=50, byte_capacity=50):
+        pass

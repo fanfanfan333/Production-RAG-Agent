@@ -121,10 +121,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # ── Startup: ensure Qdrant collection exists ──────────────────────────────
     await ensure_collection()
 
-    # ── Startup: recover stuck documents ──────────────────────────────────────
-    from app.services.document_service import recover_stuck_documents
-    await recover_stuck_documents()
-
     # ── Startup: probe the multimodal (vision) model（部分4）─────────────────
     # "将 Vision 打开，如果没有就先放弃 vision"：这里做一次性可用性探测并
     # 打印明确结论 —— 模型没拉取时不会报错，多模态环节自动降级，
@@ -152,11 +148,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     lease = None
     try:
+        from app.coordination.lease import acquire_coordinator_lease
+        from app.services.document_service import recover_stuck_documents
+
+        # Upload and coordination jobs are process-local. Claim the database before recovering either.
+        lease = await acquire_coordinator_lease(engine)
+        await recover_stuck_documents()
         if _settings.COORDINATION_ENABLED:
-            from app.coordination.lease import acquire_coordinator_lease
             from app.coordination.repository import SqlTaskRepository
 
-            lease = await acquire_coordinator_lease(engine)
             recovered = await SqlTaskRepository().recover_interrupted()
             if recovered:
                 logger.warning("Coordination recovery: %d task(s) marked interrupted", recovered)

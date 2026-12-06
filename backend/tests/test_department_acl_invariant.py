@@ -166,7 +166,7 @@ def test_upload_department_without_department_user_is_4xx(monkeypatch):
 
     monkeypatch.setattr(
         docs_mod, "get_settings",
-        lambda: types.SimpleNamespace(MAX_FILES_PER_UPLOAD=10, MAX_PENDING_INGESTIONS=10),
+        lambda: types.SimpleNamespace(MAX_FILES_PER_UPLOAD=10, MAX_PENDING_INGESTIONS=10, MAX_UPLOAD_SIZE_MB=50, MAX_PENDING_INGESTION_MB=128),
     )
 
     async def _fake_validate(_upload, _settings):
@@ -178,7 +178,7 @@ def test_upload_department_without_department_user_is_4xx(monkeypatch):
         id=UOWN, role="dept_manager", department_id=None, is_admin=False,
         tenant_id="t1", username="dm-no-dept",
     )
-    upload = types.SimpleNamespace(filename="a.pdf", content_type="application/pdf")
+    upload = types.SimpleNamespace(filename="a.pdf", content_type="application/pdf", size=1)
 
     with pytest.raises(HTTPException) as excinfo:
         asyncio.run(

@@ -103,7 +103,16 @@ async def upload_documents(
         )
 
     try:
-        with reserve_ingestion_slots(len(files), capacity=settings.MAX_PENDING_INGESTIONS):
+        max_file_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        # Starlette tracks multipart file sizes from parsed bytes, independently of client headers.
+        size = sum(
+            min(f.size, max_file_bytes + 1) if f.size is not None else max_file_bytes + 1
+            for f in files
+        )
+        with reserve_ingestion_slots(
+            len(files), capacity=settings.MAX_PENDING_INGESTIONS,
+            size=size, byte_capacity=settings.MAX_PENDING_INGESTION_MB * 1024 * 1024,
+        ):
             return await _accept_upload(files, collection_id, access_level, company_id, user, settings)
     except IngestionQueueFull:
         raise HTTPException(

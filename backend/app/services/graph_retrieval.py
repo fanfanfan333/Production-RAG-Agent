@@ -8,7 +8,7 @@ import uuid
 from dataclasses import dataclass
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, func, or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
@@ -151,14 +151,29 @@ async def index_step(document_id, scope, *, restart=False):
                      .where(DocumentChunkTerm.document_id == document_id).order_by(DocumentChunkTerm.chunk_index))).all()
             revision = hashlib.sha256((doc.file_hash + json.dumps([list(row) for row in terms])).encode()).hexdigest()
             job = await session.get(GraphIndex, document_id)
-            if restart or job is None or job.revision != revision:
-                await session.execute(delete(GraphEntity).where(GraphEntity.document_id == document_id))
+            if job is not None and job.source_revision is None:
+                job.source_revision = job.revision
+                if job.status == "completed":
+                    job.active_revision = job.revision
+            if restart or job is None or job.source_revision != revision:
                 if job is None:
                     job = GraphIndex(document_id=document_id)
                     session.add(job)
-                job.revision, job.cursor, job.total = revision, 0, len(terms)
+                if job.source_revision != revision:
+                    job.active_revision = None
+                obsolete = delete(GraphEntity).where(GraphEntity.document_id == document_id)
+                if job.active_revision is not None:
+                    obsolete = obsolete.where(GraphEntity.revision != job.active_revision)
+                await session.execute(obsolete)
+                job.source_revision = revision
+                job.revision, job.cursor, job.total = uuid.uuid4().hex, 0, len(terms)
+            revision = job.revision
             if job.cursor >= len(terms):
                 job.status, job.error = "completed", None
+                job.active_revision = revision
+                await session.execute(delete(GraphEntity).where(
+                    GraphEntity.document_id == document_id, GraphEntity.revision != revision,
+                ))
                 return {"status": job.status, "cursor": job.cursor, "total": job.total}
             job.status = "pending"
             index, point_id, _ = terms[job.cursor]
@@ -183,7 +198,7 @@ async def index_step(document_id, scope, *, restart=False):
                         GraphEntity.name == name, GraphEntity.kind == kind,
                     ))
                     if entity is None:
-                        entity = GraphEntity(document_id=document_id, revision=revision, name=name, kind=kind)
+                        entity = GraphEntity(document_id=document_id, revision=revision, name=name, kind=kind, search_name=normal_name(name))
                         session.add(entity)
                         await session.flush()
                     entity_ids.append(entity.id)
@@ -199,6 +214,11 @@ async def index_step(document_id, scope, *, restart=False):
             job.cursor += 1
             job.status = "completed" if job.cursor == job.total else "pending"
             job.error = None
+            if job.status == "completed":
+                job.active_revision = revision
+                await session.execute(delete(GraphEntity).where(
+                    GraphEntity.document_id == document_id, GraphEntity.revision != revision,
+                ))
             return {"status": job.status, "cursor": job.cursor, "total": job.total}
 
 
@@ -258,6 +278,25 @@ def bridge_contexts(query, edges):
     return contexts
 
 
+async def _verified_edges(rows, scope):
+    if not rows:
+        return []
+    payloads = await source_chunks(list({(r.document_id, r.chunk_index, r.point_id) for r, *_ in rows}), scope)
+    edges = []
+    for relation, left, ltype, right, rtype, filename in rows:
+        payload = payloads.get(relation.point_id)
+        if not payload:
+            continue
+        text = str(payload.get("text") or "")
+        if hashlib.sha256(text.encode()).hexdigest() != relation.source_hash or relation.evidence not in text:
+            continue
+        chunk = RetrievedChunk(str(relation.document_id), filename, int(payload.get("page_number") or 1),
+            relation.chunk_index, text, 0.0, _acl_payload=payload,
+            **_media_fields(payload), **_line_fields(payload), **_position_fields(payload), **_analysis_fields(payload))
+        edges.append(GraphEdge(left, ltype, right, rtype, relation.predicate, chunk, relation.evidence))
+    return edges
+
+
 async def graph_candidates(query, scope, collection_id=None, document_id=None):
     if scope is None:
         raise GraphPermissionError("missing scope")
@@ -265,33 +304,42 @@ async def graph_candidates(query, scope, collection_id=None, document_id=None):
     async with get_db_session() as session:
         statement = select(GraphRelation, subject.name, subject.kind, obj.name, obj.kind, Document.filename).join(
             Document, Document.id == GraphRelation.document_id).join(
-            GraphIndex, (GraphIndex.document_id == Document.id) & (GraphIndex.revision == GraphRelation.revision)).join(
+            GraphIndex, (GraphIndex.document_id == Document.id) & or_(
+                GraphIndex.active_revision == GraphRelation.revision,
+                and_(GraphIndex.active_revision.is_(None), GraphIndex.status == "completed",
+                     GraphIndex.revision == GraphRelation.revision),
+            )).join(
             subject, subject.id == GraphRelation.subject_id).join(obj, obj.id == GraphRelation.object_id).where(
-            to_sql(scope.predicate(), Document), Document.status == DocumentStatus.COMPLETED, GraphIndex.status == "completed")
+            to_sql(scope.predicate(), Document), Document.status == DocumentStatus.COMPLETED)
         if collection_id:
             statement = statement.where(Document.collection_id == uuid.UUID(str(collection_id)))
         if document_id:
             statement = statement.where(Document.id == document_id)
-        # shortcut: cap the scoped graph at 1000 edges; use indexed frontier queries before larger rollouts.
+        # Bound candidate reads after selecting query entities and then their typed neighbors.
+        order = (GraphRelation.document_id, GraphRelation.chunk_index, GraphRelation.id)
         try:
-            rows = (await session.execute(statement.order_by(GraphRelation.document_id, GraphRelation.chunk_index).limit(1000))).all()
+            seeds = await session.execute(statement.where(or_(
+                func.strpos(normal_name(query), subject.search_name) > 0,
+                func.strpos(normal_name(query), obj.search_name) > 0,
+            )).order_by(*order).limit(500))
+            first = expand(query, await _verified_edges(seeds.all(), scope), hops=1)
+            if not first:
+                return [], []
+            frontier = sorted({
+                (normal_name(name), kind)
+                for edge in first
+                for name, kind in ((edge.subject, edge.subject_type), (edge.obj, edge.object_type))
+            })
+            neighbors = await session.execute(statement.where(or_(
+                tuple_(subject.search_name, subject.kind).in_(frontier),
+                tuple_(obj.search_name, obj.kind).in_(frontier),
+            )).order_by(*order).limit(500))
+            edges = first[:]
+            for edge in await _verified_edges(neighbors.all(), scope):
+                if edge not in edges:
+                    edges.append(edge)
         except SQLAlchemyError as exc:
             raise GraphPermissionError("graph scope verification failed") from exc
-        if not rows:
-            return [], []
-        payloads = await source_chunks(list({(r.document_id, r.chunk_index, r.point_id) for r, *_ in rows}), scope)
-        edges = []
-        for relation, left, ltype, right, rtype, filename in rows:
-            payload = payloads.get(relation.point_id)
-            if not payload:
-                continue
-            text = str(payload.get("text") or "")
-            if hashlib.sha256(text.encode()).hexdigest() != relation.source_hash or relation.evidence not in text:
-                continue
-            chunk = RetrievedChunk(str(relation.document_id), filename, int(payload.get("page_number") or 1),
-                relation.chunk_index, text, 0.0, _acl_payload=payload,
-                **_media_fields(payload), **_line_fields(payload), **_position_fields(payload), **_analysis_fields(payload))
-            edges.append(GraphEdge(left, ltype, right, rtype, relation.predicate, chunk, relation.evidence))
         selected = expand(query, edges)
         contexts = bridge_contexts(query, selected)
         chunks, seen = [], set()

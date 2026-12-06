@@ -255,7 +255,8 @@ def test_migration_file_exists_and_chains_to_head() -> None:
     # D-03 修复在链首补 b1a0c9d8e7f6（8 张核心表建表），并在链尾新增
     # c9e1f2a3b4d5（补 chunk_parents/document_objects 的 owner_id 外键），
     # head 随之前移到 c9e1f2a3b4d5。
-    assert heads == ["c9e1f2a3b4d5"], f"迁移未挂在唯一 head 上，当前 heads={heads}"
+    assert heads == ["d6a41f80ce22"], f"迁移未挂在唯一 head 上，当前 heads={heads}"
+    assert revisions["d6a41f80ce22"] == "c9e1f2a3b4d5"
     # 只保证"唯一 head"不够：把新迁移的 down_revision 写错也能凑出单头，
     # 但链会断在半路。这里显式钉死链尾关系。
     assert revisions["c9e1f2a3b4d5"] == "v8p9q0r1s2t3"

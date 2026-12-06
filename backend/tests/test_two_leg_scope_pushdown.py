@@ -325,3 +325,14 @@ def test_independent_keyword_candidates_keep_existing_gates(monkeypatch, backend
             assert not calls
     finally:
         rs._bm25_cache.clear()
+
+@pytest.mark.parametrize("exclude", [False, True])
+def test_id_only_filter_excludes_out_of_scope_vector_hit(monkeypatch, exclude):
+    import app.services.retrieval_service as rs
+    from app.services.metadata import MetadataFilter
+
+    _wire(monkeypatch, rs, hits=[_Hit(0.9, _allowed_payload())])
+    monkeypatch.setattr(rs.get_settings(), "HYBRID_SEARCH_ENABLED", False)
+    flt = MetadataFilter(exclude_document_ids=[DOC]) if exclude else MetadataFilter(document_ids=[str(uuid.uuid4())])
+    assert rs._metadata_conditions(flt)
+    assert asyncio.run(rs.retrieve_chunks_scoped("q", scope=_scope(), metadata_filter=flt)) == []

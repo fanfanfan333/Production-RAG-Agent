@@ -59,6 +59,27 @@ def test_real_graph_retry_acl_stale_source_and_delete(monkeypatch):
             result = await graph.index_step(doc_id, scope)
             assert result["status"] == "completed" and result["cursor"] == 1
             assert len((await graph.graph_candidates("甲", scope, document_id=doc_id))[1]) == 1
+            # More than 1,000 unrelated edges sort before the only relevant one.
+            async with get_db_session() as session:
+                job = await session.get(GraphIndex, doc_id)
+                left = GraphEntity(document_id=doc_id, revision=job.active_revision, kind="organization",
+                                   name="无关企业", search_name="无关企业")
+                right = GraphEntity(document_id=doc_id, revision=job.active_revision, kind="organization",
+                                    name="无关机构", search_name="无关机构")
+                session.add_all([left, right])
+                await session.flush()
+                session.add_all([
+                    GraphRelation(document_id=doc_id, revision=job.active_revision, chunk_index=-i,
+                                  point_id=point_id, subject_id=left.id, object_id=right.id,
+                                  predicate="投资", evidence="ignored", source_hash="0" * 64)
+                    for i in range(1, 1002)
+                ])
+            assert len((await graph.graph_candidates("甲", scope, document_id=doc_id))[1]) == 1
+            monkeypatch.setattr(graph, "extract", fail)
+            assert (await graph.index_step(doc_id, scope, restart=True))["status"] == "failed"
+            assert len((await graph.graph_candidates("甲", scope, document_id=doc_id))[1]) == 1
+            monkeypatch.setattr(graph, "extract", extract)
+            assert (await graph.index_step(doc_id, scope))["status"] == "completed"
             assert await graph.graph_candidates("甲", foreign_scope, document_id=doc_id) == ([], [])
             async with get_db_session() as session:
                 await session.execute(update(DocumentObject).where(DocumentObject.document_id == doc_id)

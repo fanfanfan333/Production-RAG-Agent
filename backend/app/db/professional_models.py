@@ -14,6 +14,8 @@ class GraphIndex(Base):
     __tablename__ = "graph_indexes"
     document_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True)
     revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_revision: Mapped[str | None] = mapped_column(String(64))
+    active_revision: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     cursor: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -29,6 +31,7 @@ class GraphEntity(Base):
     revision: Mapped[str] = mapped_column(String(64))
     kind: Mapped[str] = mapped_column(String(32))
     name: Mapped[str] = mapped_column(String(128), index=True)
+    search_name: Mapped[str] = mapped_column(Text, index=True)
 
 
 class GraphRelation(Base):
