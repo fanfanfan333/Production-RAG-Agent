@@ -23,6 +23,7 @@ Features: Chunk-level checkpointing, idempotent resume, dynamic batch fallback.
 import asyncio
 import hashlib
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -155,6 +156,25 @@ class PreparedUpload:
 # 别处引用它，任务可能在运行途中被 GC 回收并静默取消（CPython 的已知陷阱）。
 _ingestion_tasks: dict[uuid.UUID, asyncio.Task] = {}
 _cancelled_ingestions: set[uuid.UUID] = set()
+_ingestion_lock = asyncio.Lock()
+_reserved_ingestion_slots = 0
+
+
+class IngestionQueueFull(Exception):
+    pass
+
+
+@contextmanager
+def reserve_ingestion_slots(count: int, *, capacity: int):
+    # Reserve before reading file bytes. One server worker owns this queue.
+    global _reserved_ingestion_slots
+    if active_ingestion_count() + _reserved_ingestion_slots + count > capacity:
+        raise IngestionQueueFull
+    _reserved_ingestion_slots += count
+    try:
+        yield
+    finally:
+        _reserved_ingestion_slots -= count
 
 
 def cancel_ingestion(doc_id: uuid.UUID) -> bool:
@@ -1132,10 +1152,13 @@ async def _ingestion_runner(
 ) -> None:
     """后台任务入口：跑完管线后把任务从注册表摘掉。"""
     try:
-        await _run_ingestion(
-            prep, filename, content, settings,
-            owner_id=owner_id, collection_id=collection_id,
-        )
+        async with _ingestion_lock:
+            if doc_id in _cancelled_ingestions:
+                raise asyncio.CancelledError
+            await _run_ingestion(
+                prep, filename, content, settings,
+                owner_id=owner_id, collection_id=collection_id,
+            )
     except asyncio.CancelledError:
         _cancelled_ingestions.discard(doc_id)
         await _update_document(doc_id, status=DocumentStatus.FAILED, current_stage="cancelled",

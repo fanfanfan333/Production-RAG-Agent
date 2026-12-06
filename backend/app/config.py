@@ -547,6 +547,7 @@ class Settings(BaseSettings):
     # ── Upload limits ──────────────────────────────────────────────────────────
     MAX_UPLOAD_SIZE_MB: int = 50            # per-file size limit
     MAX_FILES_PER_UPLOAD: int = 10
+    MAX_PENDING_INGESTIONS: int = 10  # Active plus queued files per backend worker.
 
     # ── PDF Chunking ────────────────────────────────────────────────────────────
     MIN_CHUNK_SIZE: int = 500              # target minimum chars per chunk

@@ -18,7 +18,12 @@ from app.db.models import DocumentStatus
 from app.db.user_models import User
 from app.schemas.document import DocumentResult, UploadResponse
 from app.services.audit_service import record_audit
-from app.services.document_service import prepare_upload, schedule_ingestion
+from app.services.document_service import (
+    IngestionQueueFull,
+    prepare_upload,
+    reserve_ingestion_slots,
+    schedule_ingestion,
+)
 from app.services.tenancy import effective_department_id, effective_tenant_id
 from app.utils.file_utils import validate_document_upload
 from app.utils.logging import get_logger
@@ -97,6 +102,17 @@ async def upload_documents(
             ),
         )
 
+    try:
+        with reserve_ingestion_slots(len(files), capacity=settings.MAX_PENDING_INGESTIONS):
+            return await _accept_upload(files, collection_id, access_level, company_id, user, settings)
+    except IngestionQueueFull:
+        raise HTTPException(
+            status_code=429, detail="入库队列已满，请稍后重试或减少本次上传文件数。",
+            headers={"Retry-After": "30"},
+        ) from None
+
+
+async def _accept_upload(files, collection_id, access_level, company_id, user, settings) -> UploadResponse:
     # ── Guard: collection belongs to the caller ───────────────────────────────
     if collection_id is not None:
         from app.db.postgres import get_db_session

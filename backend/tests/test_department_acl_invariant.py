@@ -166,7 +166,7 @@ def test_upload_department_without_department_user_is_4xx(monkeypatch):
 
     monkeypatch.setattr(
         docs_mod, "get_settings",
-        lambda: types.SimpleNamespace(MAX_FILES_PER_UPLOAD=10),
+        lambda: types.SimpleNamespace(MAX_FILES_PER_UPLOAD=10, MAX_PENDING_INGESTIONS=10),
     )
 
     async def _fake_validate(_upload, _settings):

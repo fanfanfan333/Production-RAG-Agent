@@ -400,3 +400,40 @@ if __name__ == "__main__":
             _mp.undo()
     print("\n" + ("ALL PASSED" if failures == 0 else f"{failures} FAILED"))
     sys.exit(1 if failures else 0)
+
+def test_background_ingestion_runs_only_one_pipeline_at_a_time(monkeypatch):
+    async def run():
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+        started = []
+
+        async def pipeline(prep, filename, *args, **kwargs):
+            started.append(filename)
+            first_started.set()
+            await release.wait()
+
+        monkeypatch.setattr(ds, "_run_ingestion", pipeline)
+        docs = [FakeDoc(DocumentStatus.PENDING) for _ in range(2)]
+        try:
+            for i, doc in enumerate(docs):
+                ds.schedule_ingestion(ds.PreparedUpload(doc=doc, tenant_id="default", file_size=1), str(i), b"a")
+            await asyncio.wait_for(first_started.wait(), timeout=2)
+            assert started == ["0"]
+        finally:
+            release.set()
+            await asyncio.gather(*(ds._ingestion_tasks[d.id] for d in docs if d.id in ds._ingestion_tasks))
+        assert started == ["0", "1"]
+
+    asyncio.run(run())
+
+def test_upload_reservation_rejects_over_capacity_and_releases_on_error():
+    import pytest
+
+    with pytest.raises(ValueError):
+        with ds.reserve_ingestion_slots(2, capacity=2):
+            with pytest.raises(ds.IngestionQueueFull):
+                with ds.reserve_ingestion_slots(1, capacity=2):
+                    pytest.fail("over-capacity upload was admitted")
+            raise ValueError("validation failed")
+    with ds.reserve_ingestion_slots(2, capacity=2):
+        pass
