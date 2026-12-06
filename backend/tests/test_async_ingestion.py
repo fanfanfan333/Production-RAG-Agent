@@ -439,6 +439,8 @@ def test_upload_reservation_rejects_over_capacity_and_releases_on_error():
         pass
 
 def test_queued_ingestion_can_cancel_while_another_document_is_running(monkeypatch):
+    monkeypatch.setattr(ds, "_ingestion_lock", asyncio.Lock())
+
     async def run():
         active = asyncio.Event()
         release = asyncio.Event()
@@ -457,6 +459,7 @@ def test_queued_ingestion_can_cancel_while_another_document_is_running(monkeypat
         for doc in (first, second):
             ds.schedule_ingestion(ds.PreparedUpload(doc=doc, tenant_id="default", file_size=1), "a.md", b"a")
         tasks = [ds._ingestion_tasks[d.id] for d in (first, second)]
+        deletion = None
         try:
             await asyncio.wait_for(active.wait(), timeout=2)
             deletion = asyncio.create_task(ds.stop_ingestion_before_delete(second.id))
@@ -469,7 +472,7 @@ def test_queued_ingestion_can_cancel_while_another_document_is_running(monkeypat
         finally:
             release.set()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if "deletion" in locals():
+            if deletion is not None:
                 await asyncio.gather(deletion, return_exceptions=True)
 
     asyncio.run(run())

@@ -1168,6 +1168,7 @@ async def _ingestion_runner(
                 owner_id=owner_id, collection_id=collection_id,
             )
     except asyncio.CancelledError:
+        _waiting_ingestions.discard(doc_id)
         _cancelled_ingestions.discard(doc_id)
         await _update_document(doc_id, status=DocumentStatus.FAILED, current_stage="cancelled",
                                error_message="已取消入库；重新上传同一文件可继续。")
