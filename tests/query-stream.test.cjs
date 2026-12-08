@@ -25,7 +25,7 @@ test("streaming uses the same-origin proxy by default", () => {
   assert.equal(getStreamApiBase(), process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "/api");
 });
 
-async function runStream(t, content, split = false) {
+async function runStream(t, content, split = false, onError = (error) => { throw error; }) {
   const original = global.fetch;
   t.after(() => { global.fetch = original; });
   const bytes = new TextEncoder().encode(content);
@@ -42,7 +42,7 @@ async function runStream(t, content, split = false) {
     onToken: (token) => received.tokens.push(token),
     onSources: () => {},
     onDone: (id) => received.done.push(id),
-    onError: (error) => { throw error; },
+    onError,
   });
   return { promise, received };
 }
@@ -66,4 +66,70 @@ test("completion marker without trailing newline is accepted", async (t) => {
   const { promise, received } = await runStream(t, "data: [DONE]");
   await promise;
   assert.equal(received.done.length, 1);
+});
+
+test("an error followed by the wire terminator never completes the failed answer", async (t) => {
+  const errors = [];
+  const { promise, received } = await runStream(t,
+    'data: {"type":"chunk","content":"部分"}\n\ndata: {"type":"error","message":"模型不可用"}\n\ndata: [DONE]\n\n',
+    true, (error) => errors.push(error.message));
+  await promise;
+  assert.deepEqual(received.tokens, ["部分"]);
+  assert.deepEqual(received.done, []);
+  assert.deepEqual(errors, ["模型不可用"]);
+});
+
+test("do not dispatch buffered data after stop or after success", async (t) => {
+  const abort = new AbortController();
+  const original = global.fetch;
+  t.after(() => { global.fetch = original; });
+  const bytes = new TextEncoder().encode(
+    'data: {"type":"chunk","content":"首块"}\n\ndata: {"type":"chunk","content":"旧块"}\n\ndata: [DONE]\n\n');
+  global.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const events = [];
+  await streamQuery({
+    query: "question", signal: abort.signal,
+    onToken(token) { events.push(token); abort.abort(); },
+    onSources() {}, onDone() { events.push("done"); }, onError() {},
+  });
+  assert.deepEqual(events, ["首块"]);
+});
+
+test("success stops processing any stale data bundled after the terminal event", async (t) => {
+  const { promise, received } = await runStream(t,
+    'data: {"type":"done","conversation_id":"c1"}\n\ndata: {"type":"chunk","content":"旧块"}\n\ndata: [DONE]\n\n');
+  await promise;
+  assert.deepEqual(received.tokens, []);
+  assert.deepEqual(received.done, ["c1"]);
+});
+
+test("a failure thrown by the caller is not converted into answer text", async (t) => {
+  const { promise, received } = await runStream(t,
+    'data: {"type":"error","message":"模型不可用"}\n\ndata: [DONE]\n\n');
+  await assert.rejects(promise, /模型不可用/);
+  assert.deepEqual(received.tokens, []);
+  assert.deepEqual(received.done, []);
+});
+
+test("history playback keeps a refusal and its unused-source status together", () => {
+  const { normalizeTurnMeta } = loadTs(path.resolve(__dirname, "../lib/api/normalize.ts"));
+  const { restoreChatMessages } = loadTs(path.resolve(__dirname, "../lib/chat-history.ts"));
+  const [message] = restoreChatMessages([
+    {
+      role: "assistant",
+      content: "原文未给出。",
+      ...normalizeTurnMeta({
+        answer_status: { refused: true, sources_used: false, note: "来源未采用" },
+        sources: [{ document_id: "abc", filename: "notes.txt" }],
+      }),
+    },
+  ], () => "restored-1");
+  assert.equal(message.id, "restored-1");
+  assert.equal(message.sources.length, 1);
+  assert.deepEqual(message.answerStatus, { refused: true, sourcesUsed: false, note: "来源未采用" });
 });

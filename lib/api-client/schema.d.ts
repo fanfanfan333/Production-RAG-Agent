@@ -481,7 +481,7 @@ export interface components {
              * Qdrant
              * @enum {string}
              */
-            qdrant: "connected" | "not_connected";
+            qdrant: "connected" | "not_connected" | "collection_missing" | "collection_mismatch";
         };
         /**
          * QueryRequest

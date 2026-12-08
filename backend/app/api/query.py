@@ -48,6 +48,7 @@ Client-side usage example (JavaScript):
 
 import json
 import uuid
+from contextlib import aclosing
 from typing import Annotated, AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -166,15 +167,15 @@ async def _generate_sse(
     #
     # 【T3 决策 10-①】请求入口**一次性**签发请求级五维 ``UserScope``，注入 master
     # graph / 文档列表；此后链路内不可变（frozen），且禁止在服务层重新签发。
-    user_scope = await request_security_scope(user)
-    scope = user_scope.base
-    # 个人库归属**恒为本人**（含平台管理员）：owner_id 不再是"None = admin 全览"，
-    # 因此这里必须是 user.id，否则管理员会连自己的个人库都检索不到。
-    owner = scope.owner_id
-    # 第三层（会话归属）用单一公司键：admin 无归属公司 → None（与改造前一致）
-    conversation_tenant = home_tenant_id(user)
-    department = scope.department_id
     try:
+        user_scope = await request_security_scope(user)
+        scope = user_scope.base
+        # 个人库归属**恒为本人**（含平台管理员）：owner_id 不再是"None = admin 全览"，
+        # 因此这里必须是 user.id，否则管理员会连自己的个人库都检索不到。
+        owner = scope.owner_id
+        # 第三层（会话归属）用单一公司键：admin 无归属公司 → None（与改造前一致）
+        conversation_tenant = home_tenant_id(user)
+        department = scope.department_id
         conv_id = await get_or_create_conversation(
             conversation_id, owner_id=owner, tenant_id=conversation_tenant,
         )
@@ -195,7 +196,7 @@ async def _generate_sse(
         history_messages, history_window = split_recent_history(history, recent_pairs)
     except Exception as exc:
         logger.exception("Conversation setup failed: %s", exc)
-        yield _sse({"type": "error", "message": f"Conversation setup failed: {exc}"})
+        yield _sse({"type": "error", "message": "无法加载会话，请稍后重试。"})
         yield _sse("[DONE]")
         return
 
@@ -246,18 +247,26 @@ async def _generate_sse(
             user_scope=user_scope,
         )
 
+    terminal_received = False
     try:
-        async for graph_event in graph_events:
-            # Check for client disconnect on each event to stop early
-            if await request.is_disconnected():
-                logger.info("Client disconnected mid-stream for conv=%s", conv_id)
-                return
+        async with aclosing(graph_events) as events:
+            async for graph_event in events:
+                if await request.is_disconnected():
+                    logger.info("Client disconnected mid-stream for conv=%s", conv_id)
+                    return
 
-            yield _sse(graph_event)
+                terminal_received = graph_event.get("type") in {"done", "error"}
+                yield _sse(graph_event)
+                if terminal_received:
+                    break
 
+        if not terminal_received:
+            logger.warning("RAG graph ended without a terminal event for conv=%s", conv_id)
+            yield _sse({"type": "error", "message": "回答提前中断，请稍后重试。"})
     except Exception as exc:
         logger.exception("RAG graph stream error for conv=%s: %s", conv_id, exc)
-        yield _sse({"type": "error", "message": str(exc)})
+        if not terminal_received:
+            yield _sse({"type": "error", "message": "生成回答失败，请稍后重试。"})
 
     # ── 5. SSE stream terminator ──────────────────────────────────────────────
     yield _sse("[DONE]")
@@ -401,6 +410,5 @@ async def query_endpoint(
             "Cache-Control": "no-cache, no-transform",  # prevent proxy gzip buffering of SSE
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",       # disable nginx proxy buffering
-            "Access-Control-Allow-Origin": "*",
         },
     )

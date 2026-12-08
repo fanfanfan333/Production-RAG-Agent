@@ -77,8 +77,10 @@ async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
 
 async def dispose_engine() -> None:
     """Gracefully close the connection pool on shutdown."""
-    global _engine
-    if _engine is not None:
-        await _engine.dispose()
+    global _engine, _session_factory
+    engine = _engine
+    _engine = None
+    _session_factory = None
+    if engine is not None:
+        await engine.dispose()
         logger.info("PostgreSQL engine disposed")
-        _engine = None

@@ -124,111 +124,117 @@ type SseHandler = Pick<
   | "onGraphRetrieval"
 >;
 
-/** 把单个 SSE data 行分发到对应回调。 */
-function dispatchSseData(data: string, handlers: SseHandler) {
+/** Dispatch one data line; only an explicit success or error terminates the turn. */
+function dispatchSseData(data: string, handlers: SseHandler): boolean {
   if (data === "[DONE]") {
     handlers.onDone();
-    return;
+    return true;
   }
+  let message: unknown;
   try {
-    const parsed = JSON.parse(data) as Record<string, unknown>;
-    const type = String(parsed.type ?? parsed.event ?? "");
-
-    // Query Router 判定结果（新增事件；旧后端不会发，忽略即可）
-    if (type === "intent") {
-      handlers.onRoute?.({
-        intent: String(parsed.intent ?? ""),
-        reason: String(parsed.reason ?? ""),
-      });
-      return;
-    }
-    // Retrieval Grader 判定结果：good=false 表示正在改写重试
-    if (type === "grade") {
-      handlers.onGrade?.({
-        good: parsed.good === true,
-        retry: Number(parsed.retry ?? 0),
-        reason: String(parsed.reason ?? ""),
-      });
-      return;
-    }
-    // Output Guard 审计信号（问题3+问题4）
-    // 归一化实现与"历史回放"共用（见 lib/api/normalize.ts）：数组 → 条数
-    // 的换算以前只写在这里，重新打开历史会话时徽标就显示不出来了。
-    if (type === "output_guard") {
-      const guard = normalizeOutputGuard(parsed);
-      if (guard) handlers.onOutputGuard?.(guard);
-      return;
-    }
-    if (type === "graph_retrieval") {
-      handlers.onGraphRetrieval?.({notice: String(parsed.notice ?? ""), paths: Array.isArray(parsed.paths) ? parsed.paths : []});
-      return;
-    }
-    if (type === "sources" || parsed.sources) {
-      handlers.onSources(normalizeSources(parsed.sources ?? parsed.data));
-      return;
-    }
-    // Evidence Gate 判定（证据形态是否足以作答；不足时后端已直接拒答）
-    if (type === "evidence") {
-      const evidence = normalizeEvidence(parsed);
-      if (evidence) handlers.onEvidence?.(evidence);
-      return;
-    }
-    // Citation Verifier 五项校验结论
-    if (type === "citation_check") {
-      const check = normalizeCitationCheck(parsed);
-      if (check) handlers.onCitationCheck?.(check);
-      return;
-    }
-    // Cross-document relation analysis (问题1): per-document digests
-    if (type === "doc_digests") {
-      const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
-      handlers.onSources(
-        (docs as Record<string, unknown>[]).map(normalizeDigest)
-      );
-      return;
-    }
-    if (type === "thinking_delta") {
-      handlers.onThinking?.(String(parsed.content ?? ""));
-      return;
-    }
-    // 答复性质（拒答 / 正常）—— 修正"拒答却挂着引用来源"的矛盾展示
-    if (type === "answer_status") {
-      handlers.onAnswerStatus?.({
-        refused: Boolean(parsed.refused ?? false),
-        sourcesUsed: Boolean(parsed.sources_used ?? true),
-        note: parsed.note ? String(parsed.note) : undefined,
-      });
-      return;
-    }
-    if (type === "error") {
-      handlers.onError(
-        new Error(String(parsed.message ?? parsed.content ?? "生成失败"))
-      );
-      return;
-    }
-    if (type === "done") {
-      handlers.onDone(
-        parsed.conversation_id ? String(parsed.conversation_id) : undefined
-      );
-      return;
-    }
-
-    const token = String(
-      parsed.content ??
-        parsed.token ??
-        parsed.text ??
-        parsed.delta ??
-        (type === "token" ? parsed.data : "") ??
-        ""
-    );
-    if (token) handlers.onToken(token);
+    message = JSON.parse(data);
   } catch {
-    if (data) handlers.onToken(data);
+    throw new ApiError(502, "收到无效的回答数据，请重试");
   }
+  if (!message || typeof message !== "object" || Array.isArray(message)) {
+    throw new ApiError(502, "收到无效的回答数据，请重试");
+  }
+  const parsed = message as Record<string, unknown>;
+  const type = String(parsed.type ?? parsed.event ?? "");
+
+  // Query Router 判定结果（新增事件；旧后端不会发，忽略即可）
+  if (type === "intent") {
+    handlers.onRoute?.({
+      intent: String(parsed.intent ?? ""),
+      reason: String(parsed.reason ?? ""),
+    });
+    return false;
+  }
+  // Retrieval Grader 判定结果：good=false 表示正在改写重试
+  if (type === "grade") {
+    handlers.onGrade?.({
+      good: parsed.good === true,
+      retry: Number(parsed.retry ?? 0),
+      reason: String(parsed.reason ?? ""),
+    });
+    return false;
+  }
+  // Output Guard 审计信号（问题3+问题4）
+  // 归一化实现与"历史回放"共用（见 lib/api/normalize.ts）：数组 → 条数
+  // 的换算以前只写在这里，重新打开历史会话时徽标就显示不出来了。
+  if (type === "output_guard") {
+    const guard = normalizeOutputGuard(parsed);
+    if (guard) handlers.onOutputGuard?.(guard);
+    return false;
+  }
+  if (type === "graph_retrieval") {
+    handlers.onGraphRetrieval?.({notice: String(parsed.notice ?? ""), paths: Array.isArray(parsed.paths) ? parsed.paths : []});
+    return false;
+  }
+  if (type === "sources" || parsed.sources) {
+    handlers.onSources(normalizeSources(parsed.sources ?? parsed.data));
+    return false;
+  }
+  // Evidence Gate 判定（证据形态是否足以作答；不足时后端已直接拒答）
+  if (type === "evidence") {
+    const evidence = normalizeEvidence(parsed);
+    if (evidence) handlers.onEvidence?.(evidence);
+    return false;
+  }
+  // Citation Verifier 五项校验结论
+  if (type === "citation_check") {
+    const check = normalizeCitationCheck(parsed);
+    if (check) handlers.onCitationCheck?.(check);
+    return false;
+  }
+  // Cross-document relation analysis (问题1): per-document digests
+  if (type === "doc_digests") {
+    const docs = Array.isArray(parsed.documents) ? parsed.documents : [];
+    handlers.onSources(
+      (docs as Record<string, unknown>[]).map(normalizeDigest)
+    );
+    return false;
+  }
+  if (type === "thinking_delta") {
+    handlers.onThinking?.(String(parsed.content ?? ""));
+    return false;
+  }
+  // 答复性质（拒答 / 正常）—— 修正"拒答却挂着引用来源"的矛盾展示
+  if (type === "answer_status") {
+    handlers.onAnswerStatus?.({
+      refused: Boolean(parsed.refused ?? false),
+      sourcesUsed: Boolean(parsed.sources_used ?? true),
+      note: parsed.note ? String(parsed.note) : undefined,
+    });
+    return false;
+  }
+  if (type === "error") {
+    handlers.onError(
+      new Error(String(parsed.message ?? parsed.content ?? "").trim() || "生成失败，请重试")
+    );
+    return true;
+  }
+  if (type === "done") {
+    handlers.onDone(
+      parsed.conversation_id ? String(parsed.conversation_id) : undefined
+    );
+    return true;
+  }
+
+  const token = String(
+    parsed.content ??
+      parsed.token ??
+      parsed.text ??
+      parsed.delta ??
+      (type === "token" ? parsed.data : "") ??
+      ""
+  );
+  if (token) handlers.onToken(token);
+  return false;
 }
 
 export async function streamQuery(options: StreamQueryOptions): Promise<void> {
-  // 直连 FastAPI 后端（绕过 Next.js 代理），确保 SSE 逐 token 到达
+  // Default to the same-origin Next.js proxy; an explicit backend URL can bypass it.
   const base = getStreamApiBase();
   const token = getStoredToken();
 
@@ -256,6 +262,10 @@ export async function streamQuery(options: StreamQueryOptions): Promise<void> {
     throw new ApiError(0, "无法连接服务器，请确认后端服务已启动");
   }
 
+  if (options.signal?.aborted) {
+    void res.body?.cancel().catch(() => {});
+    return;
+  }
   if (res.status === 401) {
     clearStoredToken();
     if (typeof window !== "undefined" && window.location.pathname !== "/login") {
@@ -276,6 +286,7 @@ export async function streamQuery(options: StreamQueryOptions): Promise<void> {
   // 非流式回退：后端直接返回 JSON（理论上不会发生，保留兜底）
   if (!contentType.includes("text/event-stream")) {
     const json = (await res.json()) as Record<string, unknown>;
+    if (options.signal?.aborted) return;
     if (json.sources) {
       options.onSources(normalizeSources(json.sources));
     }
@@ -292,46 +303,43 @@ export async function streamQuery(options: StreamQueryOptions): Promise<void> {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let finished = false;
-  const onDoneOnce = (conversationId?: string) => {
-    if (finished) return;
-    finished = true;
-    options.onDone(conversationId);
-  };
-  const handlers: SseHandler = { ...options, onDone: onDoneOnce };
-
+  let terminal = false;
+  let reachedEOF = false;
   const handleLine = (rawLine: string) => {
-    const line = rawLine.replace(/\r$/, "");
-    if (!line.startsWith("data:")) return;
-    const data = line.slice(5).trim();
-    if (!data) return;
-    dispatchSseData(data, handlers);
+    if (!rawLine.startsWith("data:")) return;
+    const data = rawLine.slice(5).trim();
+    if (data) terminal = dispatchSseData(data, options);
   };
 
   try {
-    while (true) {
+    while (!terminal && !options.signal?.aborted) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (options.signal?.aborted) return;
+      if (done) {
+        reachedEOF = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       let newlineIdx: number;
-      while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+      while (!terminal && !options.signal?.aborted && (newlineIdx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, newlineIdx);
         buffer = buffer.slice(newlineIdx + 1);
         handleLine(line);
       }
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) handleLine(buffer.trim());
-  } catch (err) {
-    if ((err as Error).name === "AbortError") {
-      return; // 用户主动停止
+    if (reachedEOF && !terminal && !options.signal?.aborted) {
+      buffer += decoder.decode();
+      if (buffer.trim()) handleLine(buffer);
     }
+  } catch (err) {
+    if (options.signal?.aborted || (err as Error).name === "AbortError") return;
     throw err;
   } finally {
+    if (!reachedEOF) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 
-  if (!finished) {
+  if (!terminal && !options.signal?.aborted) {
     throw new ApiError(502, "回答连接中断，当前内容可能不完整，请重试");
   }
 }

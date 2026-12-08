@@ -64,8 +64,12 @@ def is_refusal(answer: str) -> bool:
     """判断一段答案是否是"拒答"（模型主动拒答或门控拒答）."""
     if not answer:
         return False
-    head = answer.strip()[:80]
-    return MODEL_REFUSAL_SENTINEL[:20] in head
+    text = answer.strip()
+    # Qwen3 occasionally uses this short abstention instead of the requested
+    # sentinel. Match the whole answer so a real answer discussing this phrase
+    # or answering another part of a question keeps its evidence citations.
+    short_refusal = bool(re.fullmatch(r"原文未给出[。.!！]?", text))
+    return short_refusal or MODEL_REFUSAL_SENTINEL[:20] in text[:80]
 
 
 # ── 判定结果 ─────────────────────────────────────────────────────────────────

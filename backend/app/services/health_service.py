@@ -4,17 +4,18 @@ Health-check service.
 Performs real connectivity checks against:
   - Ollama          → GET /api/tags (lists locally available models)
   - PostgreSQL      → raw asyncpg ping (SELECT 1)
-  - Qdrant          → cluster info endpoint
+  - Qdrant          → validate the configured vector collection
 """
 
 import asyncio
 
 import asyncpg
 import httpx
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.config import get_settings
-from app.db.qdrant import get_qdrant_client
-from app.schemas.health import HealthResponse, OllamaStatus, ServiceStatus
+from app.db.qdrant import get_qdrant_client, rag_vector_configuration_error
+from app.schemas.health import HealthResponse, OllamaStatus, QdrantStatus, ServiceStatus
 from app.utils.logging import get_logger
 from app.utils.ollama_models import matching_ollama_model
 
@@ -64,17 +65,26 @@ async def _check_postgres(settings) -> ServiceStatus:
         return "not_connected"
 
 
-async def _check_qdrant() -> ServiceStatus:
-    """Call Qdrant's cluster info endpoint via the async client."""
+async def _check_qdrant(settings) -> QdrantStatus:
+    """Distinguish daemon failure from a missing or incompatible RAG collection."""
     try:
         client = get_qdrant_client()
-        info = await asyncio.wait_for(client.get_collections(), timeout=5)
-        logger.debug(
-            "Qdrant check OK — %d collection(s)", len(info.collections)
+        info = await asyncio.wait_for(
+            client.get_collection(collection_name=settings.QDRANT_COLLECTION), timeout=5,
         )
+        problem = rag_vector_configuration_error(info, settings.EMBEDDING_DIMENSION)
+        if problem:
+            logger.warning("Qdrant collection is incompatible: %s", problem)
+            return "collection_mismatch"
         return "connected"
+    except UnexpectedResponse as exc:
+        if exc.status_code == 404:
+            logger.warning("Qdrant collection is missing: %s", settings.QDRANT_COLLECTION)
+            return "collection_missing"
+        logger.warning("Qdrant check failed: HTTP %s", exc.status_code)
+        return "not_connected"
     except Exception as exc:
-        logger.warning("Qdrant check failed: %s", exc)
+        logger.warning("Qdrant check failed: %s", type(exc).__name__)
         return "not_connected"
 
 
@@ -88,7 +98,7 @@ async def get_health() -> HealthResponse:
     ollama_status, postgres_status, qdrant_status = await asyncio.gather(
         _check_ollama(settings),
         _check_postgres(settings),
-        _check_qdrant(),
+        _check_qdrant(settings),
     )
 
     overall = (
