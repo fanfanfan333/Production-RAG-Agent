@@ -15,8 +15,8 @@ router = APIRouter(tags=["Health"])
     response_model=HealthResponse,
     summary="System health check",
     description=(
-        "Returns the connectivity status for Ollama, PostgreSQL, and Qdrant. "
-        "Overall `status` is `ok` only when all services are reachable."
+        "Checks PostgreSQL/Qdrant connectivity and whether the configured Ollama chat model is installed. "
+        "Overall `status` is `ok` only when all three checks pass."
     ),
 )
 async def health_check() -> HealthResponse:

@@ -471,7 +471,7 @@ export interface components {
              * Ollama
              * @enum {string}
              */
-            ollama: "connected" | "not_connected";
+            ollama: "connected" | "not_connected" | "model_missing";
             /**
              * Postgres
              * @enum {string}

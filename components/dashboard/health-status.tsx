@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 
 export function HealthStatus() {
-  const { health, loading, error, refetch } = useHealth();
+  const { health, loading, refetch } = useHealth();
 
   const services = [
     { name: "后端 API", key: "backend", value: health?.backend },
@@ -35,7 +35,7 @@ export function HealthStatus() {
         : "bg-amber-400";
 
   const statusLabel = (val: string | undefined) =>
-    isOnline(val) ? "在线" : isOffline(val) ? "离线" : "未知";
+    val === "model_missing" ? "缺少模型" : isOnline(val) ? "在线" : isOffline(val) ? "离线" : "未知";
 
   return (
     <motion.div

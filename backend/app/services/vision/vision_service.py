@@ -31,6 +31,7 @@ import httpx
 
 from app.config import get_settings
 from app.utils.logging import get_logger
+from app.utils.ollama_models import matching_ollama_model
 
 logger = get_logger(__name__)
 
@@ -107,7 +108,9 @@ class VisionService:
                 timeout=min(5.0, float(settings.VISION_TIMEOUT_SECONDS)),
             )
             resp.raise_for_status()
-            models = resp.json().get("models", []) or []
+            models = resp.json()["models"]
+            if not isinstance(models, list):
+                raise ValueError("invalid Ollama model list")
         except Exception as exc:      # noqa: BLE001
             self._probe_error = f"ollama unreachable: {exc}"
             logger.warning(
@@ -117,22 +120,13 @@ class VisionService:
             return False
 
         wanted = self.model
-        wanted_base = wanted.split(":")[0]
-        for entry in models:
-            name = str(entry.get("name") or entry.get("model") or "")
-            if not name:
-                continue
+        entry = matching_ollama_model(models, wanted)
+        if entry is not None:
+            # Older Ollama versions omit capabilities from the list.
             caps = entry.get("capabilities") or []
-            if name != wanted and name.split(":")[0] != wanted_base:
-                continue
-            # 若 Ollama 明确报告了能力列表，要求其包含 vision
             if caps and "vision" not in caps:
-                self._probe_error = f"model '{name}' has no vision capability"
-                logger.warning(
-                    "Configured vision model '%s' exists but reports capabilities=%s "
-                    "(no 'vision') — vision disabled",
-                    name, caps,
-                )
+                self._probe_error = f"model '{wanted}' has no vision capability"
+                logger.warning("Configured model '%s' does not support vision", wanted)
                 return False
             return True
 
@@ -142,7 +136,7 @@ class VisionService:
             "Vision understanding / image Q&A will be skipped — "
             "run `ollama pull %s` to enable it.",
             wanted,
-            ", ".join(str(m.get("name")) for m in models) or "none",
+            ", ".join(str(m.get("name") or m.get("model")) for m in models if isinstance(m, dict)) or "none",
             wanted,
         )
         return False

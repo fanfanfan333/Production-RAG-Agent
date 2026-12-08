@@ -44,6 +44,8 @@ function StatusBadge({ status }: { status: string }) {
 
   const label = isHealthy
     ? "正常"
+    : normalized === "model_missing"
+      ? "缺少模型"
     : status === "unknown"
       ? "未知"
       : isOffline
