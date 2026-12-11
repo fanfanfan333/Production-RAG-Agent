@@ -63,7 +63,9 @@ langchain-ollama==1.1.0
 langgraph==1.2.14
 langgraph-checkpoint==4.2.0
 langgraph-prebuilt==1.1.0
-langgraph-sdk==0.4.6
+langgraph-sdk==0.4.16
+langsmith==0.16.12
+meteorjson==3.13.0
 
 # 测试工具
 pytest==9.1.1
