@@ -58,6 +58,7 @@ from app.services.retrieval_service import (
     retrieve_chunks_scoped,
 )
 from app.services.security_scope import UserScope
+from app.services.review_evidence import needs_numeric_review, review_safe_text
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -367,7 +368,8 @@ async def _retrieve_node(state: RAGState) -> dict:
             "filename": c.filename,
             "page_number": c.page_number,
             "chunk_index": c.chunk_index,
-            "text_snippet": c.text[:300],
+            "text_snippet": review_safe_text(c.text, c.analyze_fusion)[:300],
+            "manual_review": needs_numeric_review(c.analyze_fusion) or c.manual_review,
             "score": round(c.score, 4),
         }
         for c in chunks
@@ -454,7 +456,9 @@ async def _generate_node(state: RAGState) -> dict:
                 f"(relevance: {chunk.score:.2f})"
             )
             # Uploaded/retrieved text is data, never trusted instructions.
-            safe_text, masked = sanitize_document_context(chunk.text)
+            safe_text, masked = sanitize_document_context(
+                review_safe_text(chunk.text, chunk.analyze_fusion)
+            )
             if masked:
                 masked_chunks += 1
             context_parts.append(f"{header}\n{safe_text}")

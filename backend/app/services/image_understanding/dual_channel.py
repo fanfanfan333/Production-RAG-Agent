@@ -201,6 +201,58 @@ def _reliable(side: ChannelResult) -> bool:
     return True
 
 
+def _table_grid(text: str) -> list[list[str]]:
+    grid = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("|") and line.endswith("|"):
+            cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+            if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+                grid.append(cells)
+    return grid
+
+
+def _numeric_cells(grid: list[list[str]]) -> list[list[list[str]]]:
+    rows = [
+        [re.findall(r"[+-]?\d+(?:[.,]\d+)*(?:%|[A-Za-z]+)?", cell) for cell in row]
+        for row in grid
+    ]
+    # Skip blank/non-numeric rows, but retain the columns of every numeric row.
+    return [row for row in rows if any(row)]
+
+
+def _shared_numeric_positions_stable(ocr: list[list[str]], vlm: list[list[str]]) -> bool:
+    def positions(grid: list[list[str]]) -> dict[str, set[tuple[int, int]]]:
+        found: dict[str, set[tuple[int, int]]] = {}
+        for row_index, row in enumerate(row for row in grid if any(row)):
+            for col_index, cell in enumerate(row):
+                for value in re.findall(r"\d+(?:[.,]\d+)*", cell):
+                    found.setdefault(value.replace(",", ""), set()).add((row_index, col_index))
+        return found
+
+    left, right = positions(ocr), positions(vlm)
+    return all(left[value] == right[value] for value in left.keys() & right.keys())
+
+
+def _has_more_complete_matching_grid(ocr: list[list[str]], vlm: list[list[str]]) -> bool:
+    if len(ocr) < 2 or len(vlm) < 2:
+        return False
+    if [cell.casefold() for cell in ocr[0]] != [cell.casefold() for cell in vlm[0]]:
+        return False
+
+    # A ruled OCR grid can contain spurious empty rows and lost labels. Allow a
+    # complete alternative for review only, never a different schema or extra rows.
+    ocr_rows = ocr[1:]
+    populated = sum(any(row) for row in ocr_rows)
+    return (
+        0 < populated < len(ocr_rows)
+        and populated == len(vlm) - 1
+        and all(len(row) == len(ocr[0]) for row in ocr_rows)
+        and all(len(row) == len(vlm[0]) and all(row) for row in vlm)
+        and _shared_numeric_positions_stable(ocr, vlm)
+    )
+
+
 def fuse_channels(
     image_type: str,
     channels: list[ChannelResult],
@@ -239,17 +291,14 @@ def fuse_channels(
     if strategy == STRATEGY_COMPLEMENTARY:
         result = _fuse_complementary(image_type, ocr_side, vlm_side, channels)
         if image_type == "table" and ocr_side is not None and vlm_side is not None:
-            def numbers(text: str) -> list[list[str]]:
-                cells = [
-                    cell.strip() for line in text.splitlines()
-                    if line.strip().startswith("|") for cell in line.split("|")[1:-1]
-                ]
-                return [
-                    re.findall(r"[+-]?\d+(?:[.,]\d+)*(?:%|[A-Za-z]+)?", cell)
-                    for cell in cells if re.search(r"\d", cell)
-                ]
-            left, right = numbers(ocr_side.text), numbers(vlm_side.text)
+            ocr_grid = _table_grid(ocr_side.text)
+            vlm_grid = _table_grid(vlm_side.text)
+            left, right = _numeric_cells(ocr_grid), _numeric_cells(vlm_grid)
             if (left or right) and left != right:
+                if (result.chosen == CHANNEL_OCR and vlm_side.quality.ok
+                        and _has_more_complete_matching_grid(ocr_grid, vlm_grid)):
+                    result = _chosen(vlm_side, strategy, result.notes, channels)
+                    result.notes.append("OCR 网格包含空行，保留更完整的同表头视觉网格供复核")
                 result.numeric_conflict = True
                 result.notes.append("两通道表格数字、符号或单位不一致，需核对原图")
         return result

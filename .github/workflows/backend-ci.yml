@@ -164,8 +164,8 @@ jobs:
   # 推送 v* 发布标签，或从 Actions 手动勾选 run_eval_gate=true 时运行，
   # 且必须落在带 `rag-eval` 标签的**自托管** runner 上（那里才有完整真实栈）。
   # 托管 runner 永远不会进入本 job，因此不会把自动 CI 拖死。
-  # 前提：该 self-hosted runner 上已就绪 postgres/qdrant/ollama/keycloak，并配置
-  # 好 secrets.RAG_EVAL_PASSWORD（口令只从 secrets 注入，绝不进仓库）。
+  # 前提：该 self-hosted runner 上已就绪 postgres/qdrant/ollama/keycloak。
+  # 通过 secrets 注入本地账号口令或 Keycloak 的短期 access token，绝不进仓库。
   # 发布前以本 job 的成功结论为凭据；仓库目前没有自动发布 job。
   eval-release-gate:
     name: 发布前检索质量门禁（真实栈 · 非 0 阻断）
@@ -203,6 +203,7 @@ jobs:
       - name: 真实栈评测（退出码非 0 即阻断发布）
         env:
           RAG_EVAL_PASSWORD: ${{ secrets.RAG_EVAL_PASSWORD }}
+          RAG_EVAL_ACCESS_TOKEN: ${{ secrets.RAG_EVAL_ACCESS_TOKEN }}
           RAG_EVAL_USERNAME: ${{ vars.RAG_EVAL_USERNAME || 'admin' }}
           RAG_BASE_URL: ${{ vars.RAG_BASE_URL || 'http://127.0.0.1:8000' }}
         run: python -u scripts/run_eval_baseline.py --golden eval/golden_v1.json --out /tmp/eval_baseline_report.json
