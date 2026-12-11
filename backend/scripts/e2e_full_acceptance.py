@@ -11,7 +11,7 @@
     E. 隔离性           公司之间 / 部门之间 / 个人之间（可见 + 可删 + 检索）
     F. 文档显示         个人看到的 = 本人文档 + 本部门文档 + 公司文档
 
-数据是**两公司 × 两部门 × 六账号**的真实拓扑，全部临时账号，跑完自动清理。
+数据是**两公司 × 两部门 × 六账号**的真实拓扑。仅在独立验收环境运行；脚本创建并清理自己的测试公司。
 
 运行（容器内或宿主机均可，只用标准库）：
 
@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import random
 import ssl
@@ -329,9 +330,9 @@ def cleanup(prefixes: list[str], companies: list[str]) -> str:
 
                 await delete_vectors_for_documents(doc_ids)
 
-            r_doc = await session.execute(
-                delete(Document).where(Document.id.in_(doc_ids)) if doc_ids
-                else None
+            r_doc = (
+                await session.execute(delete(Document).where(Document.id.in_(doc_ids)))
+                if doc_ids else None
             )
             r_staff = await session.execute(
                 delete(StaffRequest).where(
@@ -359,6 +360,26 @@ def cleanup(prefixes: list[str], companies: list[str]) -> str:
         return json.dumps(asyncio.run(_run()), ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001
         return f"失败（{type(exc).__name__}: {exc}）"
+
+
+@contextmanager
+def temporary_companies(base: str, admin: str, names: tuple[str, str], keep: bool):
+    """Track only IDs created successfully during this run; never adopt an existing company."""
+    created: list[tuple[str, str]] = []
+    try:
+        for name in names:
+            st, res = call("POST", "/companies", base=base, token=admin,
+                           payload={"display_name": name})
+            if st != 201 or not isinstance(res, dict) or not res.get("company_id"):
+                raise SystemExit(f"公司初始化失败 {name}: {st} {detail(res)}")
+            created.append((name, res["company_id"]))
+        yield
+    finally:
+        if not keep:
+            for name, company_id in reversed(created):
+                st, res = call("DELETE", f"/companies/{company_id}", base=base, token=admin)
+                check(f"清理本轮创建的公司 {name}", st in (200, 204, 404),
+                      f"status={st} {detail(res)}")
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -402,6 +423,18 @@ def main() -> int:
     admin = login(base, args.admin_user, args.admin_password)
     check("平台管理员登录", bool(admin))
 
+    with temporary_companies(base, admin, (comp_a, comp_b), args.keep):
+        run_checks(base, admin, comp_a, comp_b, dept_dev, dept_mkt, duty_dev,
+                   duty_mkt, pw, users, prefixes, sfx, keep=args.keep)
+
+    print(f"\n{'═' * 74}")
+    print(f"  结果：{_passed} 通过 / {_failed} 失败")
+    print(f"{'═' * 74}")
+    return 1 if _failed else 0
+
+
+def run_checks(base, admin, comp_a, comp_b, dept_dev, dept_mkt, duty_dev,
+               duty_mkt, pw, users, prefixes, sfx, *, keep: bool) -> None:
     # ══ A. 身份与申请 ══════════════════════════════════════════════════════════
     section("A. 身份与申请：注册 → 申请 → 同意 / 拒绝 → 更换岗位")
 
@@ -1179,6 +1212,27 @@ def main() -> int:
     upload(base, t_b_kb, iso_b, f"乙公司公司级 {sfx}".encode("utf-8"),
            access_level="tenant")
 
+    # A visible metadata row is not proof that the document reached the index.
+    pending = {
+        iso_priv: t_a_emp1, iso_dept: t_a_mgr, iso_comp: t_a_kb,
+        iso_mkt: t_a_emp2, iso_b: t_b_kb,
+    }
+    deadline = time.monotonic() + 90
+    while pending and time.monotonic() < deadline:
+        for filename, token in list(pending.items()):
+            status, body = list_docs(base, token)
+            row = find_doc(docs_items(body), filename) if status == 200 else None
+            if not row or row.get("status") in ("pending", "parsing", "chunking", "embedding", "indexing", "processing"):
+                continue
+            state = row.get("status")
+            check(f"隔离样本文档完成入库：{filename}", state == "completed",
+                  f"status={state} {row.get('error') or ''}")
+            del pending[filename]
+        if pending:
+            time.sleep(0.5)
+    for filename in pending:
+        check(f"隔离样本文档完成入库：{filename}", False, "等待入库超时")
+
     # 说明：向量层的检索隔离（跨公司 / 跨部门 / 个人库不外流）由
     # scripts/e2e_recall_refusal.py 用真实提问验证 —— 那里需要等入库完成。
 
@@ -1222,13 +1276,14 @@ def main() -> int:
           f"leaked={sorted(names_kb & {iso_priv, iso_mkt})}")
     check("知识库管理员仍看不到其他公司文档", iso_b not in names_kb)
 
-    # 平台管理员：跨公司可见所有公司的部门库 / 公司库，但同样看不到他人个人库
+    # 文档列表使用当前 content scope：平台管理员不会从内容列表读到测试公司文档。
+    # 管理入口（/companies 管理测试公司）在本脚本初始化时已实测。
     st, res = list_docs(base, admin)
     items = res.get("items", []) if isinstance(res, dict) else []
     names_admin = {i["filename"] for i in items}
-    check("平台管理员跨公司可见各公司的公司库文档",
-          iso_b in names_admin and iso_comp in names_admin)
-    check("平台管理员跨公司可见部门库文档", iso_dept in names_admin)
+    check("平台管理员可正常打开文档列表", st == 200, f"status={st} {detail(res)}")
+    check("平台管理员内容列表不返回测试公司的公司库、部门库文档",
+          not ({iso_b, iso_comp, iso_dept} & names_admin))
     check("平台管理员**看不到**他人的个人库文档",
           iso_priv not in names_admin and iso_mkt not in names_admin,
           f"leaked={sorted(names_admin & {iso_priv, iso_mkt})}")
@@ -1267,16 +1322,17 @@ def main() -> int:
     check("列表中每条都带能力字段（can_delete / needs_share_request）",
           all("can_delete" in i and "needs_share_request" in i for i in items))
 
-    # ══ 结果 ═══════════════════════════════════════════════════════════════════
-    if args.keep:
+    if keep:
         print(f"\n  （--keep）保留临时数据：公司={comp_a}/{comp_b}")
     else:
-        print(f"\n  清理：{cleanup(prefixes, [comp_a, comp_b])}")
-
-    print(f"\n{'═' * 74}")
-    print(f"  结果：{_passed} 通过 / {_failed} 失败")
-    print(f"{'═' * 74}")
-    return 1 if _failed else 0
+        # Rejected/unverified probe users are not yet assigned to either company.
+        # Only remove those test rows here; approved members and company files
+        # are cleaned by the scoped company API.
+        detached = [p for p in prefixes if p.startswith(("probe.", "reject."))]
+        if detached:
+            outcome = cleanup(detached, [])
+            print(f"\n  清理未入职的验收账号：{outcome}")
+            check("已清理未入职的验收账号", outcome.startswith("{"), outcome)
 
 
 if __name__ == "__main__":

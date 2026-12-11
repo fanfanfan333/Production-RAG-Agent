@@ -1053,6 +1053,7 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 | 现象                                     | 原因与处理                                                              |
 | :------------------------------------- | :----------------------------------------------------------------- |
+| `/health` 中 `ollama` 为 `model_missing` | Ollama 已在线，但配置的 `OLLAMA_MODEL` 标签未安装；用 `ollama list` 核对完整标签，再拉取对应模型。 |
 | `/health` 中 `ollama` 为 `not_connected` | 容器内 `localhost` 指容器自身；改用 `host.docker.internal:11434`（Linux 见 7.4） |
 | 8000 端口被占用                             | 修改 compose 中的端口映射，或先停止占用进程                                         |
 | BGE 模型下载缓慢或失败                          | 确认 `HF_ENDPOINT` 已生效；或手动下载后挂载到 `hf_cache` volume                   |

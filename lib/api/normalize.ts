@@ -293,7 +293,8 @@ export function normalizeHealth(raw: unknown): HealthInfo {
       pick(obj, ["postgres"]) ?? services.postgres ?? services.database
     ),
     backend: normalizeServiceStatus(
-      pick(obj, ["backend"]) ?? services.backend ?? obj.status
+      pick(obj, ["backend"]) ?? services.backend ??
+        (obj.status === "degraded" ? "connected" : obj.status)
     ),
     environment: String(
       pick(obj, ["environment", "env"]) ?? process.env.NODE_ENV ?? "development"

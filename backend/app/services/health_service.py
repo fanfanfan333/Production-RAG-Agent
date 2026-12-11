@@ -14,27 +14,29 @@ import httpx
 
 from app.config import get_settings
 from app.db.qdrant import get_qdrant_client
-from app.schemas.health import HealthResponse, ServiceStatus
+from app.schemas.health import HealthResponse, OllamaStatus, ServiceStatus
 from app.utils.logging import get_logger
+from app.utils.ollama_models import matching_ollama_model
 
 logger = get_logger(__name__)
 
 
-async def _check_ollama(settings) -> ServiceStatus:
-    """
-    Verify the local Ollama server is reachable by hitting its /api/tags
-    endpoint, which lists locally available models. This only confirms the
-    Ollama daemon is up — it does not verify that OLLAMA_MODEL specifically
-    has been pulled.
-    """
+async def _check_ollama(settings) -> OllamaStatus:
+    """Check the daemon and the exact configured chat tag without loading the model."""
     try:
         async with httpx.AsyncClient(timeout=5) as client:
-            resp = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
-            resp.raise_for_status()
+            response = await client.get(f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/tags")
+            response.raise_for_status()
+        models = response.json()["models"]
+        if not isinstance(models, list):
+            raise ValueError("invalid Ollama model list")
+        if matching_ollama_model(models, settings.OLLAMA_MODEL) is None:
+            logger.warning("Configured Ollama chat model is not installed: %s", settings.OLLAMA_MODEL)
+            return "model_missing"
         logger.debug("Ollama check OK")
         return "connected"
-    except Exception as exc:
-        logger.warning("Ollama check failed: %s", exc)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("Ollama check failed: %s", type(exc).__name__)
         return "not_connected"
 
 
@@ -51,8 +53,10 @@ async def _check_postgres(settings) -> ServiceStatus:
             ),
             timeout=5,
         )
-        await conn.fetchval("SELECT 1")
-        await conn.close()
+        try:
+            await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=5)
+        finally:
+            await conn.close(timeout=5)
         logger.debug("PostgreSQL check OK")
         return "connected"
     except Exception as exc:

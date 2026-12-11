@@ -7,11 +7,12 @@ from pydantic import BaseModel
 
 
 ServiceStatus = Literal["connected", "not_connected"]
+OllamaStatus = Literal["connected", "not_connected", "model_missing"]
 
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
-    ollama: ServiceStatus
+    ollama: OllamaStatus
     postgres: ServiceStatus
     qdrant: ServiceStatus
 

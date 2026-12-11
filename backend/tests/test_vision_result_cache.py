@@ -131,3 +131,17 @@ def test_cached_vision_result_is_not_used_when_image_acl_is_missing(service, mon
     assert result.sources == []
     assert "33500" not in result.context
     assert result.dropped_count == 1
+
+
+@pytest.mark.parametrize(("installed", "ready"), [
+    ("vision:7b", False),
+    ("vision:3b", True),
+])
+def test_vision_probe_does_not_substitute_another_size(service, monkeypatch, installed, ready):
+    monkeypatch.setattr(vision.get_settings(), "VISION_ENABLED", True)
+    monkeypatch.setattr(vision.get_settings(), "OLLAMA_VISION_MODEL", "vision:3b")
+    monkeypatch.setattr(vision.httpx, "get", lambda *args, **kwargs: SimpleNamespace(
+        raise_for_status=lambda: None,
+        json=lambda: {"models": [{"name": installed, "capabilities": ["vision"]}]},
+    ))
+    assert service._probe_sync() is ready
