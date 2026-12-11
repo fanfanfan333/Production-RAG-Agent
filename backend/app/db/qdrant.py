@@ -20,9 +20,10 @@ def get_qdrant_client() -> AsyncQdrantClient:
     global _qdrant_client
     if _qdrant_client is None:
         settings = get_settings()
+        api_key = settings.QDRANT_API_KEY
         _qdrant_client = AsyncQdrantClient(
             url=settings.qdrant_url,
-            api_key=settings.QDRANT_API_KEY,
+            api_key=api_key if api_key and api_key.strip() else None,
             timeout=10,
         )
         logger.info("Qdrant client created — url=%s", settings.qdrant_url)

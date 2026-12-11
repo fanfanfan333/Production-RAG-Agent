@@ -221,21 +221,18 @@ def delete_doc(base: str, token: str, doc_id: str) -> None:
 
 # ── 清理 ──────────────────────────────────────────────────────────────────────
 
-def cleanup(prefixes: list[str], companies: list[str]) -> str:
-    try:
-        import asyncio
+def cleanup(prefixes: list[str], companies: list[str]) -> dict[str, int]:
+    import asyncio
 
-        from sqlalchemy import delete, or_, select
+    from sqlalchemy import delete, or_, select
 
-        from app.db.models import Document
-        from app.db.postgres import get_db_session
-        from app.db.share_models import ShareRequest
-        from app.db.staff_models import StaffRequest
-        from app.db.user_models import User
-    except Exception as exc:  # noqa: BLE001
-        return f"跳过（无 app 包：{type(exc).__name__}）"
+    from app.db.models import Document
+    from app.db.postgres import get_db_session
+    from app.db.share_models import ShareRequest
+    from app.db.staff_models import StaffRequest
+    from app.db.user_models import User
 
-    async def _run() -> dict:
+    async def _run() -> dict[str, int]:
         async with get_db_session() as session:
             rows = await session.execute(
                 select(User.id, User.username).where(
@@ -283,10 +280,7 @@ def cleanup(prefixes: list[str], companies: list[str]) -> str:
                 "staff_reqs": r_staff.rowcount or 0,
             }
 
-    try:
-        return json.dumps(asyncio.run(_run()), ensure_ascii=False)
-    except Exception as exc:  # noqa: BLE001
-        return f"失败（{type(exc).__name__}: {exc}）"
+    return asyncio.run(_run())
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
@@ -364,9 +358,17 @@ def main() -> int:
         if args.keep:
             print(f"\n  （--keep）保留数据：账号={user} 公司={company}")
         else:
-            print(f"\n  清理：{cleanup([prefix, f'outsider.{sfx}'], [company])}")
-            st, res = call("DELETE", f"/companies/{company_id}", base=base, token=admin)
-            check("清理本轮创建的公司", st in (200, 204, 404), f"status={st} {detail(res)}")
+            try:
+                cleaned = cleanup([prefix, f"outsider.{sfx}"], [company])
+            except Exception as exc:  # noqa: BLE001 — report without hiding the original test failure
+                # Keep the company as a retry anchor if document/vector/account
+                # cleanup did not finish. Exception details can contain URLs or credentials.
+                check("清理本轮合成数据", False, f"{type(exc).__name__}；测试公司保留以便重试")
+            else:
+                check("清理本轮合成数据", True)
+                print(f"\n  清理：{json.dumps(cleaned, ensure_ascii=False)}")
+                st, res = call("DELETE", f"/companies/{company_id}", base=base, token=admin)
+                check("清理本轮创建的公司", st in (200, 204, 404), f"status={st} {detail(res)}")
 
     print(f"\n{'═' * 74}")
     print(f"  结果：{_passed} 通过 / {_failed} 失败 / {_skipped} 跳过")
