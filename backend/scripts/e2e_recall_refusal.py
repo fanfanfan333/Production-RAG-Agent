@@ -291,12 +291,41 @@ def cleanup(prefixes: list[str], companies: list[str]) -> str:
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 
+def verify_private_corpus(
+    base: str, owner: str, admin: str, expected_names: set[str],
+) -> None:
+    """Check the same corpus from the uploader's and the platform admin's scopes."""
+    for role, token in (("上传者", owner), ("平台管理员", admin)):
+        st, res = call("GET", "/documents?limit=100", base=base, token=token)
+        rows = res.get("documents") if isinstance(res, dict) else None
+        if not check(f"{role}可读取文档列表", st == 200 and isinstance(rows, list),
+                     f"status={st}"):
+            continue
+        matches = {row["filename"]: row.get("access_level") for row in rows
+                   if isinstance(row, dict) and row.get("filename") in expected_names}
+        if role == "上传者":
+            check("四份语料仍全部归上传者个人库",
+                  bool(expected_names) and matches == dict.fromkeys(expected_names, "private"),
+                  f"found={len(matches)}/{len(expected_names)} levels={list(matches.values())}")
+        else:
+            check("平台管理员的内容列表不包含上传者的私有语料",
+                  not matches, f"visible={len(matches)}")
+
+
+def quality_exit_code(*, failed: int, skipped: int, strict: bool) -> int:
+    return int(bool(failed or (strict and skipped)))
+
+
 def main() -> int:
+    global _passed, _failed, _skipped
+    _passed = _failed = _skipped = 0
+    _notes.clear()
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=BASE_DEFAULT)
     parser.add_argument("--admin-user", default="admin")
     parser.add_argument("--admin-password", default="RagAdmin#2026")
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--strict", action="store_true", help="失败或跳过任一检查时返回非零")
     parser.add_argument(
         "--retrieval-only", action="store_true",
         help="只验召回/准确率与「该拒的必须拒」，跳过需要 LLM 生成的误拒验证"
@@ -304,6 +333,8 @@ def main() -> int:
     )
     parser.add_argument("--ingest-timeout", type=int, default=300)
     args = parser.parse_args()
+    if args.strict and args.retrieval_only:
+        parser.error("--strict 不能与 --retrieval-only 同用")
     base = args.base.rstrip("/")
 
     sfx = "".join(random.choices(string.ascii_lowercase + string.digits, k=5))
@@ -319,7 +350,36 @@ def main() -> int:
     print("═" * 74)
 
     admin = login(base, args.admin_user, args.admin_password)
+    st, res = call("POST", "/companies", base=base, token=admin,
+                   payload={"display_name": company})
+    if st != 201 or not isinstance(res, dict) or not res.get("company_id"):
+        raise SystemExit(f"测试公司注册失败：{st} {detail(res)}")
+    company_id = res["company_id"]
+    outsider_name = f"outsider.{sfx}@example.com"
+    try:
+        acceptable = run_acceptance(args, base=base, admin=admin, company=company,
+                                    dept=dept, user=user, pw=pw, prefix=prefix,
+                                    sfx=sfx, outsider_name=outsider_name)
+    finally:
+        if args.keep:
+            print(f"\n  （--keep）保留数据：账号={user} 公司={company}")
+        else:
+            print(f"\n  清理：{cleanup([prefix, f'outsider.{sfx}'], [company])}")
+            st, res = call("DELETE", f"/companies/{company_id}", base=base, token=admin)
+            check("清理本轮创建的公司", st in (200, 204, 404), f"status={st} {detail(res)}")
 
+    print(f"\n{'═' * 74}")
+    print(f"  结果：{_passed} 通过 / {_failed} 失败 / {_skipped} 跳过")
+    for note in _notes:
+        print(f"  · {note}")
+    print(f"{'═' * 74}")
+    return 1 if not acceptable else quality_exit_code(failed=_failed, skipped=_skipped, strict=args.strict)
+
+
+def run_acceptance(
+    args: argparse.Namespace, *, base: str, admin: str, company: str, dept: str,
+    user: str, pw: str, prefix: str, sfx: str, outsider_name: str,
+) -> bool:
     # ── 0. 建账号（部门负责人：eval/run 需要 audit.read）─────────────────────
     st, res = call("POST", "/auth/register", base=base,
                    payload={"username": user, "password": pw})
@@ -378,9 +438,13 @@ def main() -> int:
     # 轮询入库终态
     deadline = time.time() + args.ingest_timeout
     pending = set(corpus.keys())
+    failed_ingest: set[str] = set()
     while pending and time.time() < deadline:
         st, res = call("GET", "/documents?limit=100", base=base, token=token)
-        rows = {d["filename"]: d for d in res.get("documents", [])}
+        if st != 200 or not isinstance(res, dict) or not isinstance(res.get("documents"), list):
+            check("入库状态接口可用", False, f"status={st} {detail(res)}")
+            return False
+        rows = {d["filename"]: d for d in res["documents"]}
         still: set[str] = set()
         for name in pending:
             row = rows.get(f"{prefix}-{name}.txt")
@@ -392,14 +456,16 @@ def main() -> int:
             if row["status"] == "failed":
                 check(f"文档入库成功：{name}", False,
                       f"status=failed error={row.get('error')}")
-                still.discard(name)
+                failed_ingest.add(name)
                 continue
             still.add(name)
         pending = still
         if pending:
             time.sleep(5)
 
-    check("四份语料全部入库完成", not pending, f"未完成={sorted(pending)}")
+    if not check("四份语料全部入库完成", not pending and not failed_ingest,
+                 f"未完成={sorted(pending)} 失败={sorted(failed_ingest)}"):
+        return False
 
     # ── 2. 金标集：document_id::chunk_index ──────────────────────────────────
     def relevant_keys(name: str) -> list[str]:
@@ -436,7 +502,7 @@ def main() -> int:
     if not check("评测接口返回成功", st == 200 and isinstance(rep, dict),
                  f"status={st} {detail(rep)}"):
         print(f"\n无法继续：{detail(rep)}")
-        return 1
+        return False
 
     recall = {int(k): v for k, v in (rep.get("recall") or {}).items()}
     precision = {int(k): v for k, v in (rep.get("precision") or {}).items()}
@@ -476,9 +542,9 @@ def main() -> int:
         "公司新任 CTO 的姓名和履历是什么？",
     ]
     answerable = [
-        ("星河项目的项目负责人是谁？", "李文博"),
-        ("天穹系统的并发上限是多少？", "12000"),
-        ("极光数据中心的 PUE 是多少？", "1.18"),
+        ("星河项目的项目负责人是谁？", "李文博", "星河项目验收报告"),
+        ("天穹系统的并发上限是多少？", "12000", "天穹系统容量设计"),
+        ("极光数据中心的 PUE 是多少？", "1.18", "极光数据中心选址说明"),
     ]
 
     # 4.1 「该拒的必须拒」—— 走 Evidence Gate，在**生成之前**短路
@@ -519,7 +585,7 @@ def main() -> int:
         false_refusals = 0
         asked_answerable = 0
         llm_down = ""
-        for query, expect in answerable:
+        for query, expect, source in answerable:
             res = ask(base, token, query)
             if res["errors"]:
                 llm_down = str(res["errors"][:1])
@@ -531,6 +597,9 @@ def main() -> int:
             check(f"可回答问题未被误拒且答出「{expect}」",
                   (not refused) and has_fact,
                   f"refused={refused} answer={res['answer'][:120]!r}")
+            check(f"作答引用正确语料「{source}」",
+                  any(source in name for name in res["sources"]),
+                  f"sources={res['sources']}")
         if llm_down:
             skip("误拒率 = 0%（可回答问题全部作答）",
                  f"LLM 不可用（生成节点报错，环境问题非代码问题）：{llm_down}")
@@ -548,40 +617,17 @@ def main() -> int:
     # ── 5. 隔离对检索同样生效（个人库不外流）────────────────────────────────
     print("\n── 4. 检索侧的隔离（个人库不流入公司 RAG）──")
     st, res = call("POST", "/auth/register", base=base,
-                   payload={"username": f"outsider.{sfx}@example.com", "password": pw})
-    if st == 201:
+                   payload={"username": outsider_name, "password": pw})
+    if check("未验证的测试账号注册成功", st == 201 and isinstance(res, dict)
+             and bool(res.get("access_token")), f"status={st} {detail(res)}"):
         outsider = res["access_token"]
-        # 未验证 → 应被身份闸门挡住，连提问都不行
         st, res = call("POST", "/query", base=base, token=outsider,
                        payload={"query": "星河项目的交付日期", "mode": "knowledge_qa"})
         check("未验证账号无法调用 /query（身份闸门）", st == 403,
               f"status={st} {detail(res)}")
-        # 验证后仍应因跨公司看不到对方内容 —— 这里只用文档列表做等价校验
-        prefixes_extra = f"outsider.{sfx}"
-    else:
-        prefixes_extra = ""
 
-    # 直接核对：语料是个人库(private)，公司内他人（未上传者）看不到
-    st, res = call("GET", "/documents?limit=100", base=base, token=admin)
-    rows = res.get("documents", []) if isinstance(res, dict) else []
-    mine = [d for d in rows if d["filename"].startswith(prefix)]
-    check("语料仍为个人库（未因评测/提问被自动发布）",
-          bool(mine) and all(d["access_level"] == "private" for d in mine),
-          f"levels={sorted({d['access_level'] for d in mine})}")
-
-    # ── 清理 ─────────────────────────────────────────────────────────────────
-    if args.keep:
-        print(f"\n  （--keep）保留数据：账号={user} 公司={company}")
-    else:
-        prefixes = [prefix] + ([prefixes_extra] if prefixes_extra else [])
-        print(f"\n  清理：{cleanup(prefixes, [company])}")
-
-    print(f"\n{'═' * 74}")
-    print(f"  结果：{_passed} 通过 / {_failed} 失败" + (f" / {_skipped} 跳过" if _skipped else ""))
-    for note in _notes:
-        print(f"  · {note}")
-    print(f"{'═' * 74}")
-    return 1 if _failed else 0
+    verify_private_corpus(base, token, admin, {f"{prefix}-{name}.txt" for name in corpus})
+    return True
 
 
 if __name__ == "__main__":
