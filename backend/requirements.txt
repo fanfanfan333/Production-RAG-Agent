@@ -33,7 +33,7 @@ langchain-core==1.6.9
 langgraph==1.2.14
 langgraph-checkpoint==4.2.0
 langgraph-prebuilt==1.1.0
-langgraph-sdk==0.4.6
+langgraph-sdk==0.4.16
 python-multipart==0.0.32
 starlette==1.6.0
 multidict==6.9.1
