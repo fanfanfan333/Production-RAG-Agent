@@ -585,6 +585,14 @@ async def _run_ingestion(
                     for pno, cs, ce in spans
                 ]
                 extraction.page_count = len(spans)
+            # Do not feed a second, unverified full-page OCR/VLM transcription
+            # back into synthesis on these scanned-table pages. The recovered
+            # text grid (if validated) is the sole numeric evidence, and the
+            # original image remains available through its existing ACL.
+            if structured.scanned_table_pages:
+                from app.services.structure.scan_table import mark_scanned_table_images
+
+                mark_scanned_table_images(extraction.images, structured.scanned_table_pages)
             extraction.parser_used = f"structure:{structured.provider}"
             logger.info(
                 "Document '%s' (id=%s): structure parser '%s' — %d page(s), %d node(s)",

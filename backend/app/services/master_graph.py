@@ -125,6 +125,12 @@ from app.services.stream_filter import (
     resolve_llm_node,
     should_stream_token,
 )
+from app.services.review_evidence import (
+    citation_fusion,
+    citation_quality,
+    needs_numeric_review,
+    review_safe_text,
+)
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -515,7 +521,9 @@ async def _retrieve_node(state: MasterState) -> dict:
             "chunk_index": c.chunk_index,
             # 引用快照同样是不可信文档数据（问题3 文档防护）：屏蔽注入段落
             # 后再发给前端展示，与喂给 LLM 的上下文保持同一套清洗规则。
-            "text_snippet": sanitize_document_context(c.text[:300])[0],
+            "text_snippet": sanitize_document_context(
+                review_safe_text(c.text, c.analyze_fusion)[:300]
+            )[0],
             "score": round(c.score, 4),
             # ── 位置信息（细粒度引用）：行号 + 一句话溯源 ─────────────────────
             "line_start": c.line_start,
@@ -525,22 +533,22 @@ async def _retrieve_node(state: MasterState) -> dict:
             "position": c.position,
             "bbox": list(c.bbox) if c.bbox else None,
             # 产出质检 + 双通道融合（图片理解的可验证事实）
-            "analyze_quality": dict(c.analyze_quality or {}),
-            "analyze_fusion": dict(c.analyze_fusion or {}),
+            "analyze_quality": citation_quality(c.analyze_quality, c.analyze_fusion),
+            "analyze_fusion": citation_fusion(c.analyze_fusion),
             "quality_score": c.quality_score,
             # ── 部分3：内容类型与图片信息（前端据此渲染图片引用）──────────
             "content_type": c.content_type,
             "image_id": c.image_id,
             "image_path": c.image_path,
             "image_url": _image_url(c.document_id, c.image_path),
-            "image_caption": c.image_caption,
+            "image_caption": None if needs_numeric_review(c.analyze_fusion) else c.image_caption,
             # 图片分类结论（table/formula/code/chart/diagram/screenshot/photo）
             # 前端据此在引用卡片上显示类型徽标
             "image_type": c.image_type,
             # 产出引擎 + 置信度 + 待人工复核（多引擎图片理解管线）
             "analyze_engine": c.analyze_engine,
             "analyze_confidence": c.analyze_confidence,
-            "manual_review": c.manual_review,
+            "manual_review": needs_numeric_review(c.analyze_fusion) or c.manual_review,
         }
         for c in chunks
     ]

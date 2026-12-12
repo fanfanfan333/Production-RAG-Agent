@@ -20,7 +20,8 @@
 
 用法（容器内）
     RAG_EVAL_PASSWORD=... python -u /tmp/run_eval_baseline.py
-凭证刻意不写进代码：从环境变量读，避免把口令提交进仓库。
+本地账号用 RAG_EVAL_PASSWORD；企业账号用 RAG_EVAL_ACCESS_TOKEN（短期 OIDC access token）。
+凭证只从环境变量读取；禁止写入命令参数、日志或仓库。
 """
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 
 
@@ -38,9 +40,9 @@ def _http(base: str, path: str, *, method: str = "GET", body: dict | None = None
           token: str | None = None, timeout: int = 300) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    if token:
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return {"ok": True, "status": resp.status, "body": json.loads(resp.read())}
@@ -49,6 +51,60 @@ def _http(base: str, path: str, *, method: str = "GET", body: dict | None = None
         return {"ok": False, "status": exc.code, "error": raw[:800]}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "status": 0, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def resolve_eval_identity(
+    base: str, *, access_token: str = "", username: str = "", password: str = ""
+) -> tuple[str, uuid.UUID, str]:
+    # 短期 OIDC access token 只从环境变量注入；不创建口令/签名校验旁路。
+    # 明确选择 OIDC 后，请求失败不得隐式回退成另一身份的本地登录。
+    if not access_token:
+        if not password:
+            raise ValueError("缺少 RAG_EVAL_ACCESS_TOKEN 或 RAG_EVAL_PASSWORD")
+        login = _http(base, "/auth/login", method="POST",
+                      body={"username": username, "password": password}, timeout=30)
+        if not login.get("ok"):
+            raise ValueError(f"本地登录失败（HTTP {login.get('status')}）")
+        login_body = login.get("body")
+        access_token = login_body.get("access_token", "") if isinstance(login_body, dict) else ""
+        if not isinstance(access_token, str) or not access_token:
+            raise ValueError("本地登录未返回 access token")
+
+    response = _http(base, "/auth/me", token=access_token, timeout=30)
+    if not response.get("ok"):
+        raise ValueError(f"评测身份校验失败（HTTP {response.get('status')}）")
+    profile = response.get("body")
+    if not isinstance(profile, dict):
+        raise ValueError("评测身份响应无效")
+    permissions = profile.get("permissions")
+    if not isinstance(permissions, list) or "audit.read" not in permissions:
+        raise ValueError("评测账号缺少 audit.read 权限")
+    actor = profile.get("username")
+    if not isinstance(actor, str) or not actor:
+        raise ValueError("评测身份响应缺少用户名")
+    try:
+        user_id = uuid.UUID(profile.get("id", ""))
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("评测身份响应缺少有效用户 ID") from None
+    return access_token, user_id, actor
+
+
+def eval_run_in_database(runs: list[dict], report: dict, username: str) -> bool:
+    try:
+        created = datetime.fromisoformat(report.get("generated_at", ""))
+    except (TypeError, ValueError):
+        return False
+    for item in runs:
+        if (item.get("source") != "database" or not item.get("id")
+                or item.get("eval_set") != report.get("eval_set")
+                or item.get("run_by") != username):
+            continue
+        try:
+            if datetime.fromisoformat(item.get("generated_at", "")) == created:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 async def resolve_labels(
@@ -421,19 +477,17 @@ async def main() -> int:
     with open(args.golden, encoding="utf-8") as f:
         golden = json.load(f)
 
-    user = os.getenv("RAG_EVAL_USERNAME", "admin")
-    password = os.getenv("RAG_EVAL_PASSWORD", "")
-    if not password:
-        print("缺少环境变量 RAG_EVAL_PASSWORD（评测需要 audit.read 权限的账号）")
+    try:
+        token, user_id, user = resolve_eval_identity(
+            args.base_url,
+            access_token=os.getenv("RAG_EVAL_ACCESS_TOKEN", ""),
+            username=os.getenv("RAG_EVAL_USERNAME", "admin"),
+            password=os.getenv("RAG_EVAL_PASSWORD", ""),
+        )
+    except ValueError as exc:
+        print(f"登录失败: {exc}")
         return 3
-
-    login = _http(args.base_url, "/auth/login", method="POST",
-                  body={"username": user, "password": password}, timeout=30)
-    if not login.get("ok"):
-        print("登录失败:", login)
-        return 3
-    token = login["body"].get("access_token")
-    print(f"login ok as {login['body'].get('user', {}).get('username')}")
+    print(f"login ok as {user}")
 
     # ── 权限 scope：**全脚本只签发一次**，三处（resolve_labels / check_negatives
     # / measure_band_headroom）共用 ──────────────────────────────────────────
@@ -449,7 +503,7 @@ async def main() -> int:
 
     async with get_db_session() as session:
         eval_user = (
-            await session.execute(select(User).where(User.username == user))
+            await session.execute(select(User).where(User.id == user_id))
         ).scalars().first()
     if eval_user is None:
         print(f"评测账号 {user!r} 在库中不存在 —— 无法签发权限 scope")
@@ -500,7 +554,7 @@ async def main() -> int:
 
     hist = _http(args.base_url, "/eval/history?limit=3", token=token, timeout=60)
     runs = (hist.get("body") or {}).get("runs") if hist.get("ok") else []
-    persisted = bool(runs) and runs[0].get("name", runs[0].get("eval_set")) == golden["name"]
+    persisted = eval_run_in_database(runs or [], report, user)
     print(f"eval/history -> runs={len(runs or [])} persisted={persisted} "
           f"source={(runs or [{}])[0].get('source')}")
 

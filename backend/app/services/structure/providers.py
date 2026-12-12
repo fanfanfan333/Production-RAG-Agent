@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from html import unescape
 from pathlib import Path
 
@@ -507,6 +508,9 @@ def _render_marker_block(block) -> str:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+_docling_pdf_lock = threading.Lock()
+
+
 class DoclingProvider(StructureProvider):
     """
     Docling —— 版面感知的 PDF/DOCX 解析.
@@ -540,7 +544,12 @@ class DoclingProvider(StructureProvider):
             src = Path(tmp) / f"input{suffix}"
             src.write_bytes(content)
             try:
-                result = DoclingEngine()._get_converter().convert(str(src))
+                converter = DoclingEngine()._get_converter()
+                if suffix.lower() == ".pdf":
+                    with _docling_pdf_lock:
+                        result = converter.convert(str(src))
+                else:
+                    result = converter.convert(str(src))
                 doc = result.document
             except Exception as exc:     # noqa: BLE001
                 logger.warning("docling convert failed: %s", exc)
@@ -553,16 +562,42 @@ class DoclingProvider(StructureProvider):
         # 按页码分桶（保持元素原始顺序）
         buckets: dict[int, list[str]] = {}
         order: list[int] = []
-        for item in items:
-            node, _level = item if isinstance(item, tuple) and len(item) == 2 else (item, None)
-            page_no = _docling_page_no(node)
-            text = _docling_markdown(node, doc)
-            if not text.strip():
-                continue
-            if page_no not in buckets:
-                buckets[page_no] = []
-                order.append(page_no)
-            buckets[page_no].append(text.strip())
+        scanned_table_pages: set[int] = set()
+        with ExitStack() as resources:
+            pdf = None
+            for item in items:
+                node, _level = item if isinstance(item, tuple) and len(item) == 2 else (item, None)
+                page_no = _docling_page_no(node)
+                text = None
+                if suffix.lower() == ".pdf" and _is_docling_table_item(node) and pdf is None:
+                    import fitz
+
+                    pdf = resources.enter_context(fitz.open(stream=content, filetype="pdf"))
+                if pdf is not None and _is_docling_table_item(node) and 0 < page_no <= len(pdf):
+                    page = pdf[page_no - 1]
+                    if not page.get_text().strip() and page.get_image_info():
+                        from app.services.structure.scan_table import REVIEW_NOTICE, recover_scanned_table
+
+                        scanned_table_pages.add(page_no)
+                        try:
+                            with _docling_pdf_lock:
+                                reader = next((pipe.ocr_model.reader for pipe in
+                                               getattr(converter, "initialized_pipelines", {}).values()
+                                               if getattr(getattr(pipe, "ocr_model", None), "reader", None)), None)
+                                text = recover_scanned_table(page, node, reader)
+                        except Exception as exc:  # noqa: BLE001 — retain review notice, not unsafe numeric text
+                            logger.warning("Ruled scan recovery failed for page %s: %s", page_no, exc)
+                        text = text or REVIEW_NOTICE
+                        if text == REVIEW_NOTICE:
+                            logger.warning("Docling scanned table requires review on page %s", page_no)
+                if text is None:
+                    text = _docling_markdown(node, doc)
+                if not text.strip():
+                    continue
+                if page_no not in buckets:
+                    buckets[page_no] = []
+                    order.append(page_no)
+                buckets[page_no].append(text.strip())
 
         if not order:
             return None
@@ -591,6 +626,7 @@ class DoclingProvider(StructureProvider):
             provider="docling",
             page_count=max(m.page_number for m in marks),
             page_marks_trustworthy=True,
+            scanned_table_pages=scanned_table_pages,
         )
 
 

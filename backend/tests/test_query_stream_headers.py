@@ -32,3 +32,15 @@ def test_gateway_still_disallows_caching_normal_responses():
     response = JSONResponse({"private": True}, headers={"Cache-Control": "public, max-age=3600"})
     _security_headers(response, "normal-request")
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_query_cors_is_left_to_the_application_middleware(monkeypatch):
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(query, "enforce_rate_limit", noop)
+    monkeypatch.setattr(query, "record_audit", noop)
+    request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1234)})
+    user = SimpleNamespace(id=uuid.uuid4(), username="qa")
+    response = asyncio.run(query.query_endpoint(QueryRequest(query="设备功率是多少？"), request, user))
+    assert "access-control-allow-origin" not in response.headers

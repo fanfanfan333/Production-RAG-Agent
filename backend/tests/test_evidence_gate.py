@@ -231,3 +231,10 @@ if __name__ == "__main__":
     for t in tests:
         t()
     print(f"\nAll {len(tests)} evidence-gate tests passed.")
+
+
+def test_short_qwen_refusal_is_not_an_evidenced_answer():
+    assert is_refusal("原文未给出。") is True
+    assert is_refusal("  原文未给出.\n") is True
+    assert is_refusal("原文未给出。合同约定付款期限为 30 天 [Source 1]。") is False
+    assert is_refusal("报告引用了「原文未给出。」[Source 1]。") is False

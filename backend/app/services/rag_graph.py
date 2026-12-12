@@ -34,6 +34,8 @@ from __future__ import annotations
 import uuid
 from typing import AsyncGenerator, TypedDict
 
+import httpx
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from langgraph.graph import END, START, StateGraph
@@ -56,6 +58,7 @@ from app.services.retrieval_service import (
     retrieve_chunks_scoped,
 )
 from app.services.security_scope import UserScope
+from app.services.review_evidence import needs_numeric_review, review_safe_text
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -365,7 +368,8 @@ async def _retrieve_node(state: RAGState) -> dict:
             "filename": c.filename,
             "page_number": c.page_number,
             "chunk_index": c.chunk_index,
-            "text_snippet": c.text[:300],
+            "text_snippet": review_safe_text(c.text, c.analyze_fusion)[:300],
+            "manual_review": needs_numeric_review(c.analyze_fusion) or c.manual_review,
             "score": round(c.score, 4),
         }
         for c in chunks
@@ -452,7 +456,9 @@ async def _generate_node(state: RAGState) -> dict:
                 f"(relevance: {chunk.score:.2f})"
             )
             # Uploaded/retrieved text is data, never trusted instructions.
-            safe_text, masked = sanitize_document_context(chunk.text)
+            safe_text, masked = sanitize_document_context(
+                review_safe_text(chunk.text, chunk.analyze_fusion)
+            )
             if masked:
                 masked_chunks += 1
             context_parts.append(f"{header}\n{safe_text}")
@@ -645,7 +651,8 @@ def _friendly_error(exc: Exception) -> str:
     if "exceed_context_size" in lowered or "exceeds the available context size" in lowered:
         return "本轮文档证据与对话历史超过模型上下文容量，生成未完成。请新建对话或缩小问题范围；管理员需检查 OLLAMA_NUM_CTX 与输入预算。"
     if (
-        "all connection attempts failed" in lowered
+        isinstance(exc, (httpx.ConnectError, ConnectionError))
+        or "all connection attempts failed" in lowered
         or "connection refused" in lowered
         or "connectionreseterror" in lowered
         or "network is unreachable" in lowered
@@ -656,7 +663,9 @@ def _friendly_error(exc: Exception) -> str:
             "且模型已下载；若确认已在运行，通常是模型正在加载或内存不足导致"
             "推理服务重启，请稍后重试。"
         )
-    if "timed out" in lowered or "timeout" in lowered or "readerror" in lowered:
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)) or any(
+        phrase in lowered for phrase in ("timed out", "timeout", "readerror")
+    ):
         return "模型响应超时，请稍后重试。"
     if "model" in lowered and ("not found" in lowered or "not_found" in lowered):
         return "模型不存在，请先执行 ollama pull 下载对应模型。"
@@ -673,7 +682,7 @@ def _friendly_error(exc: Exception) -> str:
             "已自动将上下文窗口限制为 OLLAMA_NUM_CTX（可在 .env 调低至 4096）；"
             "若仍失败，请关闭其他占内存程序后重试。"
         )
-    return f"生成失败：{text[:200]}"
+    return "生成回答失败，请稍后重试；如持续失败，请联系管理员。"
 
 
 # ── Shared graph-event → SSE-event plumbing (问题2) ───────────────────────────
@@ -926,7 +935,7 @@ async def stream_document_list(
         )
     except Exception as exc:
         logger.exception("stream_document_list: DB query failed: %s", exc)
-        yield {"type": "error", "message": f"读取文档列表失败：{exc}"}
+        yield {"type": "error", "message": "读取文档列表失败，请稍后重试。"}
         return
 
     if docs:
