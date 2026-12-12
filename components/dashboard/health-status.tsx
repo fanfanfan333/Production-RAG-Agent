@@ -34,8 +34,12 @@ export function HealthStatus() {
         ? "bg-rose-500"
         : "bg-amber-400";
 
-  const statusLabel = (val: string | undefined) =>
-    val === "model_missing" ? "缺少模型" : isOnline(val) ? "在线" : isOffline(val) ? "离线" : "未知";
+  const statusLabel = (val: string | undefined) => {
+    if (val === "model_missing") return "缺少模型";
+    if (val === "collection_missing") return "缺少集合";
+    if (val === "collection_mismatch") return "集合配置不匹配";
+    return isOnline(val) ? "在线" : isOffline(val) ? "离线" : "未知";
+  };
 
   return (
     <motion.div

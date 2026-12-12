@@ -32,6 +32,7 @@ from pathlib import Path
 
 from app.config import get_settings
 from app.db.user_models import User
+from app.services.review_evidence import needs_numeric_review, review_safe_text
 from app.services.storage import resolve_image_path
 from app.services.tenancy import can_access_document, request_scope
 from app.utils.logging import get_logger
@@ -434,10 +435,14 @@ def _build_docx(
     for chunk in text_chunks[:max_sources]:
         section_count += 1
         src_label = f"{chunk.filename}（第 {chunk.page_number} 页）"
-        heading = getattr(chunk, "heading", None) or f"来源 {section_count}：{src_label}"
+        fusion = getattr(chunk, "analyze_fusion", None)
+        disputed = needs_numeric_review(fusion)
+        heading = None if disputed else getattr(chunk, "heading", None)
+        heading = heading or f"来源 {section_count}：{src_label}"
         doc.add_heading(str(heading)[:120], level=1)
 
-        body = getattr(chunk, "parent_text", None) or chunk.text or ""
+        body = (review_safe_text(chunk.text or "", fusion) if disputed
+                else getattr(chunk, "parent_text", None) or chunk.text or "")
 
         if getattr(chunk, "content_type", "text") == "table":
             used = _add_markdown_table(doc, body, max_table_rows)
@@ -475,11 +480,13 @@ def _build_docx(
             except Exception as exc:      # noqa: BLE001
                 logger.warning("Failed to insert image %s: %s", path, exc)
                 continue
-            caption = (
-                getattr(chunk, "image_caption", None)
-                or (getattr(chunk, "text", "") or "").strip().splitlines()[0][:120]
-                or "图片"
-            )
+            fusion = getattr(chunk, "analyze_fusion", None)
+            if needs_numeric_review(fusion):
+                caption = review_safe_text("", fusion)
+            else:
+                caption = (getattr(chunk, "image_caption", None)
+                           or (getattr(chunk, "text", "") or "").strip().partition("\n")[0][:120]
+                           or "图片")
             cap = doc.add_paragraph(f"图 {image_count + 1}：{caption}")
             cap.runs[0].font.size = Pt(9)
             image_count += 1

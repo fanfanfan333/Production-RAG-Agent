@@ -47,6 +47,12 @@ from app.services.retrieval_service import (
 )
 from app.services.storage import resolve_image_path
 from app.services.vision import get_vision_service
+from app.services.review_evidence import (
+    citation_fusion,
+    citation_quality,
+    needs_numeric_review,
+    review_safe_text,
+)
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -310,10 +316,13 @@ async def build_multimodal_context(
     # 统一遍历原始顺序，保证 [Source N] 与 sources 数组一一对应
     for chunk in chunks:
         index += 1
+        under_review = needs_numeric_review(chunk.analyze_fusion)
+        chunk_evidence = review_safe_text(chunk.text, chunk.analyze_fusion)
+        manual_review = under_review or bool(chunk.manual_review)
 
         if chunk.is_image:
             vision_text: str | None = None
-            image_bytes = _load_image_bytes(chunk.document_id, chunk.image_path)
+            image_bytes = None if under_review else _load_image_bytes(chunk.document_id, chunk.image_path)
 
             if (
                 use_images
@@ -334,8 +343,8 @@ async def build_multimodal_context(
 
             body_parts: list[str] = []
             # 图片自身的可检索文本（OCR + 入库期 caption）
-            if chunk.text.strip():
-                body_parts.append(chunk.text.strip())
+            if chunk_evidence.strip():
+                body_parts.append(chunk_evidence.strip())
             # 检索期看图得到的针对性结论
             if vision_text:
                 body_parts.append(f"视觉分析: {vision_text}")
@@ -376,14 +385,14 @@ async def build_multimodal_context(
                 image_type=chunk.image_type,
                 analyze_engine=chunk.analyze_engine,
                 analyze_confidence=float(chunk.analyze_confidence or 0.0),
-                manual_review=bool(chunk.manual_review),
-                analyze_quality=dict(chunk.analyze_quality or {}),
-                analyze_fusion=dict(chunk.analyze_fusion or {}),
+                manual_review=manual_review,
+                analyze_quality=citation_quality(chunk.analyze_quality, chunk.analyze_fusion),
+                analyze_fusion=citation_fusion(chunk.analyze_fusion),
             )
         else:
             # ── small-to-big：命中子块后回填父块完整语义 ──────────────────────
-            body = chunk.text
-            if expand_parent and chunk.parent_text:
+            body = chunk_evidence
+            if expand_parent and not under_review and chunk.parent_text:
                 # 【#14】父块正文也要过对象级判定（父块可被单独提级 / 剔除）。
                 # 判定函数与 context_builder 共用，避免两个入口规则分叉。
                 from app.services.nodes.final_check_node import parent_block_allows
@@ -427,9 +436,9 @@ async def build_multimodal_context(
                 image_type=chunk.image_type,
                 analyze_engine=chunk.analyze_engine,
                 analyze_confidence=float(chunk.analyze_confidence or 0.0),
-                manual_review=bool(chunk.manual_review),
-                analyze_quality=dict(chunk.analyze_quality or {}),
-                analyze_fusion=dict(chunk.analyze_fusion or {}),
+                manual_review=manual_review,
+                analyze_quality=citation_quality(chunk.analyze_quality, chunk.analyze_fusion),
+                analyze_fusion=citation_fusion(chunk.analyze_fusion),
             )
 
         blocks.append(block)
@@ -439,7 +448,7 @@ async def build_multimodal_context(
                 "filename": chunk.filename,
                 "page_number": chunk.page_number,
                 "chunk_index": chunk.chunk_index,
-                "text_snippet": _snippet(chunk.text) or block.text[:SNIPPET_CHARS],
+                "text_snippet": _snippet(chunk_evidence) or block.text[:SNIPPET_CHARS],
                 "score": round(float(chunk.score), 4),
                 # ── 位置信息（细粒度引用）：行号 + 一句话溯源 ─────────────────
                 "line_start": chunk.line_start,
@@ -453,16 +462,16 @@ async def build_multimodal_context(
                 "image_id": chunk.image_id,
                 "image_path": chunk.image_path,
                 "image_url": _image_url(chunk.document_id, chunk.image_path),
-                "image_caption": chunk.image_caption,
+                "image_caption": None if under_review else chunk.image_caption,
                 "vision": block.vision,
                 "image_type": chunk.image_type,
                 # 多引擎管线的产出引擎 / 置信度 / 待复核（前端展示与筛选）
                 "analyze_engine": chunk.analyze_engine,
                 "analyze_confidence": float(chunk.analyze_confidence or 0.0),
-                "manual_review": bool(chunk.manual_review),
+                "manual_review": manual_review,
                 # 产出质检 + 双通道融合（前端引用卡片据此显示警示与"怎么来的"）
-                "analyze_quality": dict(chunk.analyze_quality or {}),
-                "analyze_fusion": dict(chunk.analyze_fusion or {}),
+                "analyze_quality": citation_quality(chunk.analyze_quality, chunk.analyze_fusion),
+                "analyze_fusion": citation_fusion(chunk.analyze_fusion),
                 "quality_score": chunk.quality_score,
                 "quality_warning": block.quality_warning,
                 "fusion_strategy": chunk.fusion_strategy,

@@ -60,6 +60,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
+import { restoreChatMessages } from "@/lib/chat-history";
 import { SourceCitations } from "@/components/chat/source-citations";
 import { ThinkingDots } from "@/components/chat/thinking-dots";
 import { cn } from "@/lib/utils";
@@ -542,22 +543,7 @@ export function ChatInterface() {
         if (cancelled || seq !== restoreSeqRef.current || streamingRef.current) {
           return;
         }
-        setMessages(
-          history.map((m) => ({
-            id: createId(),
-            role: m.role,
-            content: m.content,
-            // 依据快照：不还原这几项，历史里的"数据来源"就是空的
-            intent: m.intent,
-            sources: m.sources,
-            graphRetrieval: m.graphRetrieval,
-            citationCheck: m.citationCheck,
-            evidence: m.evidence,
-            multimodal: m.multimodal,
-            outputGuard: m.outputGuard,
-            document: m.document,
-          }))
-        );
+        setMessages(restoreChatMessages(history, createId));
         // 只有真正加载成功才标记，使失败（或严格模式下的首跑取消）后
         // 仍然可以重试。
         loadedConvRef.current = activeConversationId;
@@ -595,16 +581,24 @@ export function ChatInterface() {
     };
   }, [activeConversationId, setActiveConversationId]);
 
+  const cancelActiveStream = useCallback(() => {
+    const controller = abortRef.current;
+    abortRef.current = null;
+    controller?.abort();
+    streamingRef.current = false;
+    setIsStreaming(false);
+  }, []);
+
   const startNewConversation = useCallback(() => {
-    abortRef.current?.abort();
+    cancelActiveStream();
     setActiveConversationId(null);
     setMessages([]);
     setLastQuery(null);
-  }, [setActiveConversationId]);
+  }, [cancelActiveStream, setActiveConversationId]);
 
   const sendQuery = useCallback(
     async (query: string, retry = false) => {
-      if (!query.trim() || isStreaming) return;
+      if (!query.trim() || streamingRef.current) return;
 
       setLastQuery(query);
       // 问题1修复（截图1根因）:
@@ -652,7 +646,8 @@ export function ChatInterface() {
       setInput("");
       setIsStreaming(true);
       streamingRef.current = true;
-      abortRef.current = new AbortController();
+      const controller = new AbortController();
+      abortRef.current = controller;
 
       try {
         await streamQuery({
@@ -663,7 +658,7 @@ export function ChatInterface() {
           conversationId: activeConversationId,
           // 后端 query.py: mode=null → 走 LLM 路由；显式传值才跳过路由
           mode: mode ?? undefined,
-          signal: abortRef.current.signal,
+          signal: controller.signal,
           onToken: (token) => {
             setMessages((prev) =>
               prev.map((msg) =>
@@ -808,7 +803,7 @@ export function ChatInterface() {
           },
         });
       } catch (err) {
-        if ((err as Error).name === "AbortError") return;
+        if (abortRef.current !== controller || (err as Error).name === "AbortError") return;
         const message =
           err instanceof Error ? err.message : "获取回复失败";
         toast.error(message);
@@ -820,16 +815,17 @@ export function ChatInterface() {
           )
         );
       } finally {
-        setIsStreaming(false);
-        streamingRef.current = false;
-        abortRef.current = null;
+        if (abortRef.current === controller) {
+          setIsStreaming(false);
+          streamingRef.current = false;
+          abortRef.current = null;
+        }
       }
     },
     [
       activeCollectionId,
       graphRetrieval,
       activeConversationId,
-      isStreaming,
       notifyConversationChanged,
       setActiveConversationId,
     ]
@@ -851,9 +847,7 @@ export function ChatInterface() {
   }
 
   const stopGeneration = () => {
-    abortRef.current?.abort();
-    setIsStreaming(false);
-    streamingRef.current = false;
+    cancelActiveStream();
     setMessages((prev) =>
       prev.map((msg) =>
         msg.isStreaming ? { ...msg, isStreaming: false } : msg

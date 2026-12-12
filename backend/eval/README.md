@@ -8,6 +8,12 @@
 | `baseline_v1.json` | **实测基线 + 校准记录** | 记录"当前是多少"：在真实栈上实测的一套指标数字、分带扫描、以及每条结论背后的口径 |
 | `scripts/run_eval_baseline.py` | **门禁执行器** | 读金标 → 走生产同源检索 → 对账 thresholds → 非 0 即阻断发布 |
 
+Keycloak / OIDC 环境：由可信授权流程取得有 `audit.read` 的账号的短期
+access token，保密注入 `RAG_EVAL_ACCESS_TOKEN`，不要把密码或令牌写进命令行、
+日志、报告或仓库。门禁通过后端 `/auth/me` 验签并核对权限，不绕过验证、也不
+回退成本地登录。评测运行器需与后端连到同一 PostgreSQL；远程后端地址应使用 HTTPS。
+仍使用本地账号时保留 `RAG_EVAL_USERNAME` 和 `RAG_EVAL_PASSWORD` 原有方式。
+
 > 判回归请**只看 `golden_v1.json` 的 `thresholds`**，不要拿两个文件里的绝对数字
 > 跨版本比大小 —— 口径（用例数、scope、ratio）变过，绝对数字不可比。原因见下文
 > "为什么不能直接比数字"。

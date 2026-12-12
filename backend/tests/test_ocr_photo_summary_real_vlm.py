@@ -244,3 +244,30 @@ def test_real_doc_photo_flows_into_document_summary(fixture_name: str, monkeypat
         "总结里一个真值数字都没有 —— 说明照片内容没进 LLM 输入"
         f"\n总结={summary!r}\n正文={searchable[:300]!r}"
     )
+
+
+def test_real_qwen_summary_keeps_verified_value_but_not_disputed_yoy(monkeypatch):
+    """Mixed evidence control: disputed candidate visible only for manual review."""
+    from app.services import master_graph
+    from app.services.review_evidence import review_safe_text
+
+    assert _ollama_available(), "real Ollama is required"
+    raw_table = "| Metric | YoY |\n|---|---|\n| Revenue | -10.8% |\n| 累计三万三千五百元 | 待复核 |"
+    verified = "已核实的正文记录：本轮专题审计共抽查了317份票据。"
+    safe_table = review_safe_text(raw_table, {"numeric_conflict": True})
+    assert "-10.8%" not in safe_table and "三万三千五百" not in safe_table and "Revenue" in safe_table
+    digest = {
+        "filename": "synthetic-mixed-review.pdf",
+        "digest": f"{verified}\n\n{safe_table}",
+        "warnings": ["表格数字、符号或单位存在分歧，请核对原文"],
+        "page_count": 1, "chunk_count": 2, "sampled_chunks": 2,
+    }
+    monkeypatch.setattr(master_graph, "build_summary_llm", lambda **kwargs: build_summary_llm(reasoning=False))
+    summary = asyncio.run(master_graph._summarize_node({
+        "query": "总结该文档的已核实信息，必须保留经核实的抽查票据数量；待复核的表格请提示核对原文。",
+        "digests": [digest],
+    }))["answer"]
+    assert "317" in summary and "核对原文" in summary
+    assert "10.8%" not in summary and "10.8％" not in summary
+    assert all(amount not in summary for amount in ("三万三千五百", "33500", "33,500"))
+    assert "总结生成失败" not in summary

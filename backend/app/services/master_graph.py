@@ -125,6 +125,14 @@ from app.services.stream_filter import (
     resolve_llm_node,
     should_stream_token,
 )
+from app.services.review_evidence import (
+    REVIEW_WARNING,
+    citation_fusion,
+    citation_quality,
+    is_review_only,
+    needs_numeric_review,
+    review_safe_text,
+)
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -322,10 +330,15 @@ def _route_by_intent(state: MasterState) -> str:
 
 # ── 节点：Knowledge QA（rewrite → retrieve → grade）────────────────────────────
 
+def _answerable_chunks(state: MasterState) -> list[RetrievedChunk]:
+    """Keep review-only rows visible for inspection, but never grade them as facts."""
+    return [chunk for chunk in state.get("chunks") or [] if not is_review_only(chunk)]
+
+
 def _english_evidence_for_chinese_query(state):
     return bool(re.search(r"[\u4e00-\u9fff]", state["query"])) and any(
         len(re.findall(r"[A-Za-z]", chunk.text)) > max(80, 3 * len(re.findall(r"[\u4e00-\u9fff]", chunk.text)))
-        for chunk in (state.get("chunks") or [])[:3]
+        for chunk in _answerable_chunks(state)[:3]
     )
 
 
@@ -504,7 +517,7 @@ async def _retrieve_node(state: MasterState) -> dict:
         extra_vector_queries=[safe_hyde] if safe_hyde else None,
         **({"graph_chunks": candidates} if candidates else {}),
     )
-    kept = {(chunk.document_id, chunk.chunk_index) for chunk in chunks}
+    kept = {(chunk.document_id, chunk.chunk_index) for chunk in chunks if not is_review_only(chunk)}
     graph_paths = [path for path in graph_paths if (path["document_id"], path["chunk_index"]) in kept]
 
     sources = [
@@ -515,7 +528,9 @@ async def _retrieve_node(state: MasterState) -> dict:
             "chunk_index": c.chunk_index,
             # 引用快照同样是不可信文档数据（问题3 文档防护）：屏蔽注入段落
             # 后再发给前端展示，与喂给 LLM 的上下文保持同一套清洗规则。
-            "text_snippet": sanitize_document_context(c.text[:300])[0],
+            "text_snippet": sanitize_document_context(
+                review_safe_text(c.text, c.analyze_fusion)[:300]
+            )[0],
             "score": round(c.score, 4),
             # ── 位置信息（细粒度引用）：行号 + 一句话溯源 ─────────────────────
             "line_start": c.line_start,
@@ -525,22 +540,22 @@ async def _retrieve_node(state: MasterState) -> dict:
             "position": c.position,
             "bbox": list(c.bbox) if c.bbox else None,
             # 产出质检 + 双通道融合（图片理解的可验证事实）
-            "analyze_quality": dict(c.analyze_quality or {}),
-            "analyze_fusion": dict(c.analyze_fusion or {}),
+            "analyze_quality": citation_quality(c.analyze_quality, c.analyze_fusion),
+            "analyze_fusion": citation_fusion(c.analyze_fusion),
             "quality_score": c.quality_score,
             # ── 部分3：内容类型与图片信息（前端据此渲染图片引用）──────────
             "content_type": c.content_type,
             "image_id": c.image_id,
             "image_path": c.image_path,
             "image_url": _image_url(c.document_id, c.image_path),
-            "image_caption": c.image_caption,
+            "image_caption": None if needs_numeric_review(c.analyze_fusion) else c.image_caption,
             # 图片分类结论（table/formula/code/chart/diagram/screenshot/photo）
             # 前端据此在引用卡片上显示类型徽标
             "image_type": c.image_type,
             # 产出引擎 + 置信度 + 待人工复核（多引擎图片理解管线）
             "analyze_engine": c.analyze_engine,
             "analyze_confidence": c.analyze_confidence,
-            "manual_review": c.manual_review,
+            "manual_review": needs_numeric_review(c.analyze_fusion) or c.manual_review,
         }
         for c in chunks
     ]
@@ -562,7 +577,7 @@ async def _grade_node(state: MasterState) -> dict:
     """
     settings = get_settings()
 
-    chunks = state.get("chunks") or []
+    chunks = _answerable_chunks(state)
     # 关掉 grader 时，仍保留原有的分数守卫语义（HALLUCINATION_GUARD）
     if not settings.RETRIEVAL_GRADER_ENABLED and not settings.HALLUCINATION_GUARD_ENABLED:
         return {"grade_good": True, "grade_reason": "disabled"}
@@ -735,7 +750,7 @@ async def _evidence_gate_node(state: MasterState) -> dict:
     这一层必须反向 —— 宁可拒答，也不把明显不够的证据交给模型硬答。
     """
     settings = get_settings()
-    chunks = state.get("chunks") or []
+    chunks = _answerable_chunks(state)
 
     decision = evaluate_evidence(
         query=state.get("rewritten_query") or state["query"],
@@ -792,7 +807,8 @@ def _sources_with_full_text(state: MasterState) -> list[dict]:
         return sources
 
     full_texts: dict[tuple[str, int], str] = {}
-    for chunk in state.get("chunks") or []:
+    # Disputed tables keep their filtered preview and their original source number.
+    for chunk in _answerable_chunks(state):
         text = getattr(chunk, "text", None)
         if not text:
             continue
@@ -1096,9 +1112,8 @@ async def _generate_node(state: MasterState) -> dict:
 
     answer = await _stream_llm_answer(llm, messages)
     if any(source.get("manual_review") for source in sources):
-        warning = "\n\n> 图片识别结果需复核，请核对原文。"
-        emit_text(warning)
-        answer += warning
+        emit_text(REVIEW_WARNING)
+        answer += REVIEW_WARNING
 
     # sources 以 multimodal_context 节点的为准（它带图文信息与 vision 结论）
     return {"answer": answer, "agent_trace": agent_trace.as_dict()}

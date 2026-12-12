@@ -46,7 +46,11 @@ function StatusBadge({ status }: { status: string }) {
     ? "正常"
     : normalized === "model_missing"
       ? "缺少模型"
-    : status === "unknown"
+      : normalized === "collection_missing"
+        ? "缺少集合"
+        : normalized === "collection_mismatch"
+          ? "集合配置不匹配"
+          : status === "unknown"
       ? "未知"
       : isOffline
         ? "离线"

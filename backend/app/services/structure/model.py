@@ -109,6 +109,7 @@ class StructuredDocument:
     page_count: int = 0
     page_marks_trustworthy: bool = True
     warnings: list[str] = field(default_factory=list)
+    scanned_table_pages: set[int] = field(default_factory=set)
 
     @property
     def is_usable(self) -> bool:

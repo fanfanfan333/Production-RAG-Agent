@@ -28,6 +28,7 @@ from app.config import get_settings
 from app.db.models import Document, DocumentStatus
 from app.db.postgres import get_db_session
 from app.db.qdrant import get_qdrant_client
+from app.services.review_evidence import needs_numeric_review, review_safe_text
 from app.utils.logging import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover - 仅类型，避免与 security_scope 循环导入
@@ -281,7 +282,7 @@ async def collect_document_digests(
                 payload = point.payload or {}
                 fusion = payload.get("analyze_fusion")
                 review = ""
-                if isinstance(fusion, dict) and fusion.get("numeric_conflict"):
+                if needs_numeric_review(fusion):
                     review = "表格数字、符号或单位存在分歧，请核对原文"
                 elif payload.get("manual_review") is True:
                     review = "图片识别结果需复核，请核对原文"
@@ -290,7 +291,7 @@ async def collect_document_digests(
                 sample.append(
                     (
                         int(payload.get("chunk_index", 0)),
-                        str(payload.get("text", "")),
+                        review_safe_text(str(payload.get("text", "")), fusion),
                     )
                 )
             sample.sort(key=lambda item: item[0])  # reading order

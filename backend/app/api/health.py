@@ -15,7 +15,7 @@ router = APIRouter(tags=["Health"])
     response_model=HealthResponse,
     summary="System health check",
     description=(
-        "Checks PostgreSQL/Qdrant connectivity and whether the configured Ollama chat model is installed. "
+        "Checks PostgreSQL connectivity, the configured Qdrant collection, and whether the Ollama chat model is installed. "
         "Overall `status` is `ok` only when all three checks pass."
     ),
 )

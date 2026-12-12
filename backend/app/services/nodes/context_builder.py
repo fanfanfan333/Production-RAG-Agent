@@ -28,6 +28,12 @@ from app.config import get_settings
 from app.services.hybrid_search import tokenize
 from app.services.prompt_security import sanitize_document_context
 from app.services.retrieval_service import RetrievedChunk
+from app.services.review_evidence import (
+    citation_fusion,
+    citation_quality,
+    needs_numeric_review,
+    review_safe_text,
+)
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -248,8 +254,11 @@ def build_context(
         # ── small-to-big 回填：命中子块后，把父块完整文本交给 LLM ──────────
         # 检索打分用的是子块（短、准），但生成答案需要更完整的上下文，
         # 所以这里换成父块文本。父块不存在就退回子块，不影响功能。
-        body = chunk.text
-        if use_parent and chunk.parent_text:
+        under_review = needs_numeric_review(chunk.analyze_fusion)
+        chunk_evidence = review_safe_text(chunk.text, chunk.analyze_fusion)
+        body = chunk_evidence
+        use_chunk_parent = use_parent and not under_review and bool(chunk.parent_text)
+        if use_chunk_parent:
             # 【#14】父块正文同样要过对象级判定：子块可见 ≠ 父块可见。不可见时
             # 退回子块正文（少一层上下文，而不是少一条证据，更不是把提级的整节
             # 正文送出去）。判定与 multimodal 组装入口**共用同一函数**。
@@ -310,10 +319,10 @@ def build_context(
             # 引用预览用子块原文（更贴切用户看到的高亮），不用父块；
             # 但它仍是不可信文档数据，屏蔽注入段落后再展示（问题3 文档防护）。
             "text_snippet": sanitize_document_context(
-                chunk.text[:snippet_chars]
+                chunk_evidence[:snippet_chars]
             )[0],
             "score": round(chunk.score, 4),
-            "expanded_to_parent": bool(use_parent and chunk.parent_text),
+            "expanded_to_parent": use_chunk_parent,
             # ── 位置信息（细粒度引用）：行号 + 一句话溯源 ──────────────────
             "line_start": chunk.line_start,
             "line_end": chunk.line_end,
@@ -322,8 +331,8 @@ def build_context(
             "position": chunk.position,
             "bbox": list(chunk.bbox) if chunk.bbox else None,
             # 产出质检 + 双通道融合（图片理解的可验证事实）
-            "analyze_quality": dict(chunk.analyze_quality or {}),
-            "analyze_fusion": dict(chunk.analyze_fusion or {}),
+            "analyze_quality": citation_quality(chunk.analyze_quality, chunk.analyze_fusion),
+            "analyze_fusion": citation_fusion(chunk.analyze_fusion),
             "quality_score": chunk.quality_score,
             # ── 内容类型与图片信息（与 multimodal 分支 sources **契约一致**）────
             # 关闭 MULTIMODAL_CONTEXT_ENABLED 走本函数时，若缺这几个键，前端的
@@ -333,11 +342,11 @@ def build_context(
             "image_id": chunk.image_id,
             "image_path": chunk.image_path,
             "image_url": image_url_for(chunk.document_id, chunk.image_path),
-            "image_caption": chunk.image_caption,
+            "image_caption": None if under_review else chunk.image_caption,
             "image_type": chunk.image_type,
             "analyze_engine": chunk.analyze_engine,
             "analyze_confidence": float(chunk.analyze_confidence or 0.0),
-            "manual_review": bool(chunk.manual_review),
+            "manual_review": under_review or bool(chunk.manual_review),
         })
 
         # ── 【T4】引用权限快照（决策 16）：只存指纹，不存明文权限属性 ──────────

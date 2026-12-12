@@ -15,9 +15,9 @@ def test_real_graph_retry_acl_stale_source_and_delete(monkeypatch):
     from app.db.models import Document, DocumentChunkTerm, DocumentStatus
     from app.db.professional_models import GraphEntity, GraphIndex, GraphRelation
     from app.db.security_models import DocumentObject
-    from app.db.postgres import get_db_session
+    from app.db.postgres import dispose_engine, get_db_session
     from app.db.user_models import User
-    from app.db.qdrant import get_qdrant_client
+    from app.db.qdrant import close_qdrant_client, get_qdrant_client
     from app.services.security_cascade import materialize_document_objects
     from app.services.security_scope import request_security_scope
     from app.services import graph_retrieval as graph
@@ -102,4 +102,12 @@ def test_real_graph_retry_acl_stale_source_and_delete(monkeypatch):
                     await session.execute(delete(Document).where(Document.id == doc_id))
             finally:
                 await client.delete_collection(collection)
-    asyncio.run(run())
+
+    async def scenario():
+        try:
+            await run()
+        finally:
+            await close_qdrant_client()
+            await dispose_engine()
+
+    asyncio.run(scenario())

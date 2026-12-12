@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from qdrant_client.http import models as qmodels
 
 from app.config import get_settings
-from app.db.qdrant import get_qdrant_client
+from app.db.qdrant import get_qdrant_client, rag_vector_configuration_error
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -168,6 +168,10 @@ async def ensure_collection() -> None:
     names = {c.name for c in existing.collections}
 
     if collection_name in names:
+        info = await client.get_collection(collection_name=collection_name)
+        problem = rag_vector_configuration_error(info, settings.EMBEDDING_DIMENSION)
+        if problem:
+            raise RuntimeError(f"Qdrant 集合 {collection_name!r} {problem}")
         logger.debug("Qdrant collection '%s' already exists", collection_name)
         await _ensure_payload_indexes(collection_name)
         await _ensure_collection_tuning(collection_name)
