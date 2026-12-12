@@ -12,7 +12,7 @@ def test_concurrent_identical_memories_do_not_create_duplicate_rows():
     from app.agent_runtime.memory_store import save_memory
     from app.config import get_settings
     from app.db.agent_memory_models import AgentMemory
-    from app.db.postgres import get_db_session, get_engine
+    from app.db.postgres import dispose_engine, get_db_session, get_engine
 
     assert get_settings().POSTGRES_DB.endswith("_verify")
     tenant, user = "probe-" + uuid.uuid4().hex, uuid.uuid4()
@@ -52,4 +52,11 @@ def test_concurrent_identical_memories_do_not_create_duplicate_rows():
             await asyncio.gather(*tasks, return_exceptions=True)
             async with get_db_session() as session:
                 await session.execute(delete(AgentMemory).where(AgentMemory.tenant_id == tenant))
-    asyncio.run(run())
+
+    async def scenario():
+        try:
+            await run()
+        finally:
+            await dispose_engine()
+
+    asyncio.run(scenario())

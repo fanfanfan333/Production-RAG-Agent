@@ -36,16 +36,39 @@ async function runStream(t, content, split = false, onError = (error) => { throw
       controller.close();
     },
   }), { headers: { "content-type": "text/event-stream" } });
-  const received = { tokens: [], done: [] };
+  const received = { tokens: [], done: [], documents: [], multimodal: [] };
   const promise = streamQuery({
     query: "question",
     onToken: (token) => received.tokens.push(token),
     onSources: () => {},
+    onDocument: (info) => received.documents.push(info),
+    onMultimodal: (info) => received.multimodal.push(info),
     onDone: (id) => received.done.push(id),
     onError,
   });
   return { promise, received };
 }
+
+test("live document download and vision stats match history playback", async (t) => {
+  const { normalizeTurnMeta } = loadTs(path.resolve(__dirname, "../lib/api/normalize.ts"));
+  const document = { filename: "报告.docx", download_url: "/files/report", table_count: 2 };
+  const multimodal = { image_count: 3, vision_used: 1, vision_available: true };
+  const events = [
+    { type: "multimodal", ...multimodal, blocks: ["extra"] },
+    { type: "document", document },
+    { type: "document", document: {} },
+    { type: "multimodal" },
+    { type: "done", conversation_id: "c1" },
+  ];
+  const { promise, received } = await runStream(t,
+    events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), true);
+  await promise;
+  const history = normalizeTurnMeta({ document, multimodal });
+  assert.deepEqual(received.documents, [history.document]);
+  assert.deepEqual(received.multimodal, [history.multimodal]);
+  assert.deepEqual(received.tokens, []);
+  assert.deepEqual(received.done, ["c1"]);
+});
 
 test("truncated answers cannot be marked complete", async (t) => {
   const { promise, received } = await runStream(t, 'data: {"type":"token","content":"partial"}\n\n');

@@ -28,6 +28,7 @@ try:
     from app.db.company_models import Company
     from app.db.models import Document, DocumentStatus
     from app.db.postgres import get_db_session, dispose_engine
+    from app.db.qdrant import close_qdrant_client
     from app.db.user_models import User
     from app.services.staff_service import (
         delete_company,
@@ -133,8 +134,11 @@ async def _scenario() -> None:
         async with get_db_session() as s:
             assert await s.get(Company, tid) is None
     finally:
-        await _cleanup(tid, other)
-        await dispose_engine()
+        try:
+            await _cleanup(tid, other)
+        finally:
+            await close_qdrant_client()
+            await dispose_engine()
 
 
 @pytest.mark.skipif(os.getenv("RUN_DB_INTEGRATION") != "1", reason="requires an isolated test database; set RUN_DB_INTEGRATION=1")

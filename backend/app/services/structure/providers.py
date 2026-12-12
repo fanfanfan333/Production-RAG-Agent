@@ -574,10 +574,12 @@ class DoclingProvider(StructureProvider):
 
                     pdf = resources.enter_context(fitz.open(stream=content, filetype="pdf"))
                 if pdf is not None and _is_docling_table_item(node) and 0 < page_no <= len(pdf):
-                    page = pdf[page_no - 1]
-                    if not page.get_text().strip() and page.get_image_info():
-                        from app.services.structure.scan_table import REVIEW_NOTICE, recover_scanned_table
+                    from app.services.structure.scan_table import (
+                        REVIEW_NOTICE, is_scanned_table, recover_scanned_table,
+                    )
 
+                    page = pdf[page_no - 1]
+                    if is_scanned_table(page, node):
                         scanned_table_pages.add(page_no)
                         try:
                             with _docling_pdf_lock:

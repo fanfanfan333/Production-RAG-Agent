@@ -7,6 +7,8 @@ import {
 import {
   normalizeCitationCheck,
   normalizeEvidence,
+  normalizeGeneratedDocument,
+  normalizeMultimodal,
   normalizeOutputGuard,
   normalizeSources,
 } from "@/lib/api/normalize";
@@ -169,6 +171,16 @@ function dispatchSseData(data: string, handlers: SseHandler): boolean {
   }
   if (type === "graph_retrieval") {
     handlers.onGraphRetrieval?.({notice: String(parsed.notice ?? ""), paths: Array.isArray(parsed.paths) ? parsed.paths : []});
+    return false;
+  }
+  if (type === "multimodal") {
+    const info = normalizeMultimodal(parsed);
+    if (info) handlers.onMultimodal?.(info);
+    return false;
+  }
+  if (type === "document") {
+    const info = normalizeGeneratedDocument(parsed.document);
+    if (info) handlers.onDocument?.(info);
     return false;
   }
   if (type === "sources" || parsed.sources) {

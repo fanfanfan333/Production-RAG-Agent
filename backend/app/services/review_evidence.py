@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+REVIEW_WARNING = "\n\n> 图片识别结果需复核，请核对原文。"
+SCAN_REVIEW_NOTICE = "【待复核】扫描表格的行列位置无法可靠核对，未提取其数值，请核对本页原图。"
 
 _CJK_NUMBER = "零〇○一二两兩三四五六七八九十百千万亿壹贰貳叁參肆伍陆陸柒捌玖拾佰仟萬億"
 _QUANTITY_OR_PROSE = re.compile(
@@ -10,13 +12,19 @@ _QUANTITY_OR_PROSE = re.compile(
     rf"|^[{_CJK_NUMBER}]+$"
     rf"|[{_CJK_NUMBER}]+[点點][{_CJK_NUMBER}]+"
     rf"|[{_CJK_NUMBER}]+[百千万亿佰仟萬億]"
-    rf"|[{_CJK_NUMBER}]+[元圓圆角件人个個份天岁歲度倍%％]"
+    rf"|[{_CJK_NUMBER}]+\s*(?:[美欧歐港日加澳新]元|人民币|人民幣|英镑|英鎊|[元圓圆角件人个個份天岁歲度倍%％])"
     rf"|(?:正|负|負|约|約|近|共|为|為|达|達|累计|累計|合计|合計|增加|减少|減少|下降)\s*[{_CJK_NUMBER}]+"
 )
 
 
 def needs_numeric_review(fusion: object) -> bool:
     return isinstance(fusion, dict) and fusion.get("numeric_conflict") is True
+
+
+def is_review_only(chunk: object) -> bool:
+    """Review notices and disputed rows are for inspection, not factual support."""
+    return (needs_numeric_review(getattr(chunk, "analyze_fusion", None))
+            or (getattr(chunk, "text", "") or "").strip() == SCAN_REVIEW_NOTICE)
 
 
 def citation_fusion(fusion: dict | None) -> dict:

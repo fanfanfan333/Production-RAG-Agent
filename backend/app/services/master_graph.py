@@ -126,8 +126,10 @@ from app.services.stream_filter import (
     should_stream_token,
 )
 from app.services.review_evidence import (
+    REVIEW_WARNING,
     citation_fusion,
     citation_quality,
+    is_review_only,
     needs_numeric_review,
     review_safe_text,
 )
@@ -328,10 +330,15 @@ def _route_by_intent(state: MasterState) -> str:
 
 # ── 节点：Knowledge QA（rewrite → retrieve → grade）────────────────────────────
 
+def _answerable_chunks(state: MasterState) -> list[RetrievedChunk]:
+    """Keep review-only rows visible for inspection, but never grade them as facts."""
+    return [chunk for chunk in state.get("chunks") or [] if not is_review_only(chunk)]
+
+
 def _english_evidence_for_chinese_query(state):
     return bool(re.search(r"[\u4e00-\u9fff]", state["query"])) and any(
         len(re.findall(r"[A-Za-z]", chunk.text)) > max(80, 3 * len(re.findall(r"[\u4e00-\u9fff]", chunk.text)))
-        for chunk in (state.get("chunks") or [])[:3]
+        for chunk in _answerable_chunks(state)[:3]
     )
 
 
@@ -510,7 +517,7 @@ async def _retrieve_node(state: MasterState) -> dict:
         extra_vector_queries=[safe_hyde] if safe_hyde else None,
         **({"graph_chunks": candidates} if candidates else {}),
     )
-    kept = {(chunk.document_id, chunk.chunk_index) for chunk in chunks}
+    kept = {(chunk.document_id, chunk.chunk_index) for chunk in chunks if not is_review_only(chunk)}
     graph_paths = [path for path in graph_paths if (path["document_id"], path["chunk_index"]) in kept]
 
     sources = [
@@ -570,7 +577,7 @@ async def _grade_node(state: MasterState) -> dict:
     """
     settings = get_settings()
 
-    chunks = state.get("chunks") or []
+    chunks = _answerable_chunks(state)
     # 关掉 grader 时，仍保留原有的分数守卫语义（HALLUCINATION_GUARD）
     if not settings.RETRIEVAL_GRADER_ENABLED and not settings.HALLUCINATION_GUARD_ENABLED:
         return {"grade_good": True, "grade_reason": "disabled"}
@@ -743,7 +750,7 @@ async def _evidence_gate_node(state: MasterState) -> dict:
     这一层必须反向 —— 宁可拒答，也不把明显不够的证据交给模型硬答。
     """
     settings = get_settings()
-    chunks = state.get("chunks") or []
+    chunks = _answerable_chunks(state)
 
     decision = evaluate_evidence(
         query=state.get("rewritten_query") or state["query"],
@@ -800,7 +807,8 @@ def _sources_with_full_text(state: MasterState) -> list[dict]:
         return sources
 
     full_texts: dict[tuple[str, int], str] = {}
-    for chunk in state.get("chunks") or []:
+    # Disputed tables keep their filtered preview and their original source number.
+    for chunk in _answerable_chunks(state):
         text = getattr(chunk, "text", None)
         if not text:
             continue
@@ -1104,9 +1112,8 @@ async def _generate_node(state: MasterState) -> dict:
 
     answer = await _stream_llm_answer(llm, messages)
     if any(source.get("manual_review") for source in sources):
-        warning = "\n\n> 图片识别结果需复核，请核对原文。"
-        emit_text(warning)
-        answer += warning
+        emit_text(REVIEW_WARNING)
+        answer += REVIEW_WARNING
 
     # sources 以 multimodal_context 节点的为准（它带图文信息与 vision 结论）
     return {"answer": answer, "agent_trace": agent_trace.as_dict()}

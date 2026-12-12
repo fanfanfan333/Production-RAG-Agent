@@ -46,6 +46,7 @@ import re
 from app.config import get_settings
 from app.services.image_understanding.engines.base import EngineOutput
 from app.services.image_understanding.quality import QualityReport
+from app.services.table_numbers import numeric_tokens
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -205,20 +206,23 @@ def _table_grid(text: str) -> list[list[str]]:
     grid = []
     for line in text.splitlines():
         line = line.strip()
-        if line.startswith("|") and line.endswith("|"):
-            cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line[1:-1])]
-            if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
-                grid.append(cells)
+        cells = re.split(r"(?<!\\)\|", line)
+        if len(cells) < 2:
+            continue
+        if line.startswith("|"):
+            cells.pop(0)
+        if cells and not cells[-1]:
+            cells.pop()
+        cells = [cell.strip() for cell in cells]
+        if not all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells):
+            grid.append(cells)
     return grid
 
 
 def _numeric_cells(grid: list[list[str]]) -> list[list[list[str]]]:
-    rows = [
-        [re.findall(r"[+-]?\d+(?:[.,]\d+)*(?:%|[A-Za-z]+)?", cell) for cell in row]
-        for row in grid
-    ]
-    # Skip blank/non-numeric rows, but retain the columns of every numeric row.
-    return [row for row in rows if any(row)]
+    # A missing value must not shift the next value into a different row.
+    rows = [[numeric_tokens(cell) for cell in row] for row in grid]
+    return rows if any(any(row) for row in rows) else []
 
 
 def _shared_numeric_positions_stable(ocr: list[list[str]], vlm: list[list[str]]) -> bool:

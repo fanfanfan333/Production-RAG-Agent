@@ -1,20 +1,27 @@
 """Reconstruct ruled scan tables without guessing a column from text."""
 from __future__ import annotations
 
-import re
-import unicodedata
 from itertools import groupby
 
-REVIEW_NOTICE = "【待复核】扫描表格的行列位置无法可靠核对，未提取其数值，请核对本页原图。"
-_NUMBER = re.compile(
-    r"[+-]?(?:[$¥€£]\s*)?\d+(?:[.,]\d+)*"
-    r"(?:%|[a-zA-Z]+|百分点|人民币|亿元|万元|千元|兆瓦|千瓦|毫克|千克|公斤|公里|元|吨|米|份|件|年|月|日)?"
-)
+from app.services.review_evidence import SCAN_REVIEW_NOTICE as REVIEW_NOTICE
+from app.services.table_numbers import numeric_tokens as _numeric_tokens
 
 
-def _numeric_tokens(text: str) -> list[str]:
-    normalized = unicodedata.normalize("NFKC", text).replace("−", "-")
-    return [re.sub(r"\s+", "", n.casefold()) for n in _NUMBER.findall(normalized)]
+def is_scanned_table(page, node) -> bool:
+    """A native page number or nearby paragraph does not verify a raster table."""
+    import fitz
+
+    images = page.get_image_info()
+    if not images:
+        return False
+    if not page.get_text().strip():
+        return True
+    if not node.prov:
+        return False
+    bbox = node.prov[0].bbox.to_top_left_origin(page.rect.height)
+    region = fitz.Rect(bbox.as_tuple())
+    return (any(region.intersects(image["bbox"]) for image in images)
+            and not page.get_text(clip=region).strip())
 
 
 def _rules(dark):

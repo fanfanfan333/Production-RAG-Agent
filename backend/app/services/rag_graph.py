@@ -58,7 +58,7 @@ from app.services.retrieval_service import (
     retrieve_chunks_scoped,
 )
 from app.services.security_scope import UserScope
-from app.services.review_evidence import needs_numeric_review, review_safe_text
+from app.services.review_evidence import REVIEW_WARNING, is_review_only, needs_numeric_review, review_safe_text
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -396,7 +396,7 @@ def _route_after_retrieve(state: RAGState) -> str:
     if not settings.HALLUCINATION_GUARD_ENABLED:
         return "generate"
 
-    chunks = state.get("chunks") or []
+    chunks = [chunk for chunk in state.get("chunks") or [] if not is_review_only(chunk)]
     if not chunks:
         return "refuse"
 
@@ -499,7 +499,7 @@ async def _generate_node(state: RAGState) -> dict:
 
     answer = await _stream_llm_answer(llm, messages)
     if any(getattr(chunk, "manual_review", False) for chunk in state["chunks"]):
-        answer += "\n\n> 图片识别结果需复核，请核对原文。"
+        answer += REVIEW_WARNING
     return {"answer": answer}
 
 
